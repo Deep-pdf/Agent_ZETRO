@@ -1,0 +1,108 @@
+"""Application settings for NOVA.
+
+Loads configuration from environment variables and an optional `.env` file
+located at the project root. Secrets such as API keys are never hardcoded.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+
+BASE_DIR: Path = Path(__file__).resolve().parent.parent
+VALID_LOG_LEVELS: frozenset[str] = frozenset(
+    {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+)
+
+
+def _parse_allowed_dirs(raw_value: str | None, default_dir: Path) -> tuple[Path, ...]:
+    """Parse a comma-separated list of allowed directories into resolved Paths."""
+    if not raw_value or not raw_value.strip():
+        return (default_dir.resolve(),)
+    paths: list[Path] = []
+    for item in raw_value.split(","):
+        cleaned = item.strip()
+        if cleaned:
+            paths.append(Path(cleaned).expanduser().resolve())
+    return tuple(paths) if paths else (default_dir.resolve(),)
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Immutable runtime configuration for NOVA."""
+
+    app_name: str = "NOVA"
+    environment: str = "development"
+    log_level: str = "INFO"
+    base_dir: Path = BASE_DIR
+    log_dir: Path = BASE_DIR / "logs"
+    db_path: Path = BASE_DIR / "memory" / "nova_memory.sqlite3"
+    allowed_dirs: tuple[Path, ...] = field(default_factory=lambda: (BASE_DIR,))
+
+    # Cloud AI provider (OpenAI)
+    openai_api_key: str | None = field(default=None, repr=False)
+    openai_model: str = "gpt-4o-mini"
+
+    # Local AI provider (Ollama)
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "llama3.2"
+
+    # Safety defaults
+    require_confirmation: bool = True
+
+    @property
+    def has_openai_key(self) -> bool:
+        """Return True if a non-empty OpenAI API key is configured."""
+        return bool(self.openai_api_key and self.openai_api_key.strip())
+
+    def validate(self) -> list[str]:
+        """Validate configuration values and return a list of error messages."""
+        errors: list[str] = []
+        if self.log_level.upper() not in VALID_LOG_LEVELS:
+            errors.append(
+                f"Invalid NOVA_LOG_LEVEL '{self.log_level}'. "
+                f"Expected one of: {', '.join(sorted(VALID_LOG_LEVELS))}."
+            )
+        if not self.base_dir.exists():
+            errors.append(f"Base directory does not exist: {self.base_dir}")
+        if not self.ollama_base_url.startswith(("http://", "https://")):
+            errors.append(
+                f"Invalid OLLAMA_BASE_URL '{self.ollama_base_url}'. "
+                "Must start with http:// or https://."
+            )
+        return errors
+
+
+def get_settings(env_file: Path | None = None) -> Settings:
+    """Load environment variables and return a configured Settings instance.
+
+    Args:
+        env_file: Optional path to a `.env` file. Defaults to `<BASE_DIR>/.env`.
+    """
+    target_env = env_file if env_file is not None else BASE_DIR / ".env"
+    if target_env.exists():
+        load_dotenv(dotenv_path=target_env, override=False)
+
+    log_dir_raw = os.getenv("NOVA_LOG_DIR")
+    db_path_raw = os.getenv("NOVA_DB_PATH")
+    require_confirm_raw = os.getenv("NOVA_REQUIRE_CONFIRMATION", "true").strip().lower()
+
+    return Settings(
+        app_name=os.getenv("NOVA_APP_NAME", "NOVA").strip() or "NOVA",
+        environment=os.getenv("NOVA_ENV", "development").strip() or "development",
+        log_level=os.getenv("NOVA_LOG_LEVEL", "INFO").strip().upper() or "INFO",
+        base_dir=BASE_DIR,
+        log_dir=Path(log_dir_raw).expanduser().resolve() if log_dir_raw else BASE_DIR / "logs",
+        db_path=Path(db_path_raw).expanduser().resolve()
+        if db_path_raw
+        else BASE_DIR / "memory" / "nova_memory.sqlite3",
+        allowed_dirs=_parse_allowed_dirs(os.getenv("NOVA_ALLOWED_DIRS"), BASE_DIR),
+        openai_api_key=os.getenv("OPENAI_API_KEY") or None,
+        openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini",
+        ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip()
+        or "http://localhost:11434",
+        ollama_model=os.getenv("OLLAMA_MODEL", "llama3.2").strip() or "llama3.2",
+        require_confirmation=require_confirm_raw not in {"false", "0", "no"},
+    )
