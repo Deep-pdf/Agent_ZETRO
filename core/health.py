@@ -133,4 +133,12 @@ def run_health_check(settings: Settings | None = None) -> HealthReport:
         )
     )
 
+    checks.append(
+        HealthCheckItem(
+            name="Active Provider",
+            passed=active_settings.provider.lower() in {"cloud", "local"},
+            message=f"Selected mode: {active_settings.provider}",
+        )
+    )
+
     return HealthReport(checks=tuple(checks))

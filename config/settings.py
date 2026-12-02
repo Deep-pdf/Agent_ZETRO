@@ -15,6 +15,7 @@ BASE_DIR: Path = Path(__file__).resolve().parent.parent
 VALID_LOG_LEVELS: frozenset[str] = frozenset(
     {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 )
+VALID_PROVIDERS: frozenset[str] = frozenset({"cloud", "local"})
 
 
 def _parse_allowed_dirs(raw_value: str | None, default_dir: Path) -> tuple[Path, ...]:
@@ -36,6 +37,7 @@ class Settings:
     app_name: str = "ZETRO"
     environment: str = "development"
     log_level: str = "INFO"
+    provider: str = "local"
     base_dir: Path = BASE_DIR
     log_dir: Path = BASE_DIR / "logs"
     db_path: Path = BASE_DIR / "memory" / "zetro_memory.sqlite3"
@@ -65,6 +67,11 @@ class Settings:
                 f"Invalid ZETRO_LOG_LEVEL '{self.log_level}'. "
                 f"Expected one of: {', '.join(sorted(VALID_LOG_LEVELS))}."
             )
+        if self.provider.lower() not in VALID_PROVIDERS:
+            errors.append(
+                f"Invalid ZETRO_PROVIDER '{self.provider}'. "
+                f"Expected one of: {', '.join(sorted(VALID_PROVIDERS))}."
+            )
         if not self.base_dir.exists():
             errors.append(f"Base directory does not exist: {self.base_dir}")
         if not self.ollama_base_url.startswith(("http://", "https://")):
@@ -93,6 +100,7 @@ def get_settings(env_file: Path | None = None) -> Settings:
         app_name=os.getenv("ZETRO_APP_NAME", "ZETRO").strip() or "ZETRO",
         environment=os.getenv("ZETRO_ENV", "development").strip() or "development",
         log_level=os.getenv("ZETRO_LOG_LEVEL", "INFO").strip().upper() or "INFO",
+        provider=os.getenv("ZETRO_PROVIDER", "local").strip().lower() or "local",
         base_dir=BASE_DIR,
         log_dir=Path(log_dir_raw).expanduser().resolve() if log_dir_raw else BASE_DIR / "logs",
         db_path=Path(db_path_raw).expanduser().resolve()
