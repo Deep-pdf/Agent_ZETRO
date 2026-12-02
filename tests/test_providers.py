@@ -147,20 +147,114 @@ def test_gemini_provider_missing_or_invalid_model() -> None:
         api_key="test-key",
         model="gemini-nonexistent",
         client=mock_client,
+        sleep_fn=lambda _: None,
     )
-    with pytest.raises(ProviderError, match="Gemini API error \\(404\\)"):
+    with pytest.raises(ProviderError, match="unavailable or invalid \\(HTTP 404\\)"):
         invalid_model_provider.generate([ChatMessage(role="user", content="Hi")])
+    assert mock_client.models.generate_content.call_count == 1
 
 
 def test_gemini_provider_network_or_api_error() -> None:
-    """Verify GeminiProvider handles unexpected network/SDK errors gracefully."""
+    """Verify GeminiProvider retries temporary connection errors up to 3 attempts."""
     mock_client = MagicMock()
     mock_client.models.generate_content.side_effect = ConnectionError("Network down")
+    delays: list[float] = []
 
     provider = GeminiProvider(
         api_key="test-key",
         model="gemini-2.5-flash",
         client=mock_client,
+        sleep_fn=delays.append,
     )
-    with pytest.raises(ProviderError, match="Unexpected error calling Gemini"):
+    with pytest.raises(ProviderError, match="Network problem while contacting Gemini"):
         provider.generate([ChatMessage(role="user", content="Hi")])
+
+    assert mock_client.models.generate_content.call_count == 3
+    assert len(delays) == 2
+
+
+def test_gemini_provider_retries_503_and_succeeds() -> None:
+    """Verify GeminiProvider retries HTTP 503 and returns when a retry succeeds."""
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = [
+        genai_errors.APIError(503, {"error": {"message": "Service Unavailable"}}, None),
+        genai_errors.APIError(503, {"error": {"message": "Service Unavailable"}}, None),
+        SimpleNamespace(text="Recovered after 503!"),
+    ]
+    delays: list[float] = []
+
+    provider = GeminiProvider(
+        api_key="test-key",
+        model="gemini-2.5-flash",
+        client=mock_client,
+        sleep_fn=delays.append,
+    )
+    response = provider.generate([ChatMessage(role="user", content="Hi")])
+
+    assert response.content == "Recovered after 503!"
+    assert mock_client.models.generate_content.call_count == 3
+    assert len(delays) == 2
+    assert delays[1] >= delays[0] * 0.5  # exponential backoff with jitter
+
+
+def test_gemini_provider_exhausts_retries_on_503() -> None:
+    """Verify GeminiProvider stops after 3 attempts on persistent HTTP 503."""
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = genai_errors.APIError(
+        503, {"error": {"message": "Model overloaded"}}, None
+    )
+    delays: list[float] = []
+
+    provider = GeminiProvider(
+        api_key="test-key",
+        model="gemini-2.5-flash",
+        client=mock_client,
+        sleep_fn=delays.append,
+    )
+    with pytest.raises(ProviderError, match="temporarily overloaded or unavailable \\(HTTP 503\\)"):
+        provider.generate([ChatMessage(role="user", content="Hi")])
+
+    assert mock_client.models.generate_content.call_count == 3
+    assert len(delays) == 2
+
+
+def test_gemini_provider_retries_429_rate_limit() -> None:
+    """Verify GeminiProvider retries HTTP 429 and surfaces a clear message if exhausted."""
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = genai_errors.APIError(
+        429, {"error": {"message": "Quota exceeded"}}, None
+    )
+    delays: list[float] = []
+
+    provider = GeminiProvider(
+        api_key="test-key",
+        model="gemini-2.5-flash",
+        client=mock_client,
+        sleep_fn=delays.append,
+    )
+    with pytest.raises(ProviderError, match="rate limit or quota exceeded \\(HTTP 429\\)"):
+        provider.generate([ChatMessage(role="user", content="Hi")])
+
+    assert mock_client.models.generate_content.call_count == 3
+    assert len(delays) == 2
+
+
+def test_gemini_provider_does_not_retry_permanent_auth_error() -> None:
+    """Verify GeminiProvider does not retry permanent 401/403 authentication errors."""
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = genai_errors.APIError(
+        401, {"error": {"message": "API key invalid"}}, None
+    )
+    delays: list[float] = []
+
+    provider = GeminiProvider(
+        api_key="bad-key",
+        model="gemini-2.5-flash",
+        client=mock_client,
+        sleep_fn=delays.append,
+    )
+    with pytest.raises(ProviderError, match="authentication failed \\(HTTP 401\\)"):
+        provider.generate([ChatMessage(role="user", content="Hi")])
+
+    assert mock_client.models.generate_content.call_count == 1
+    assert delays == []

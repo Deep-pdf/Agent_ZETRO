@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+import logging
+import random
+import time
+from typing import Any, Callable, Sequence
 
 from google import genai
 from google.genai import errors as genai_errors
@@ -15,6 +18,12 @@ from providers.base_provider import (
     ProviderResponse,
 )
 
+RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+PERMANENT_STATUS_CODES: frozenset[int] = frozenset({400, 401, 403, 404})
+DEFAULT_MAX_ATTEMPTS: int = 3
+DEFAULT_INITIAL_DELAY: float = 1.0
+DEFAULT_JITTER: float = 0.5
+
 
 class GeminiProvider(BaseProvider):
     """Google Gemini cloud provider backed by the official `google-genai` SDK."""
@@ -24,10 +33,20 @@ class GeminiProvider(BaseProvider):
         api_key: str | None,
         model: str,
         client: Any | None = None,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        initial_delay: float = DEFAULT_INITIAL_DELAY,
+        jitter: float = DEFAULT_JITTER,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._api_key = api_key.strip() if api_key else ""
         self._model = model.strip()
         self._client = client
+        # Bound attempts strictly to [1, 3] so requests never retry indefinitely.
+        self._max_attempts = max(1, min(max_attempts, DEFAULT_MAX_ATTEMPTS))
+        self._initial_delay = max(0.0, initial_delay)
+        self._jitter = max(0.0, jitter)
+        self._sleep = sleep_fn
+        self._logger = logging.getLogger("zetro.providers.gemini")
 
     @property
     def name(self) -> str:
@@ -40,7 +59,11 @@ class GeminiProvider(BaseProvider):
         return self._model
 
     def _get_client(self) -> Any:
-        """Lazily construct the Google GenAI client when needed."""
+        """Lazily construct the Google GenAI client with SDK auto-retry disabled.
+
+        `google-genai` defaults to 5 internal retry attempts; disabling it via
+        `HttpRetryOptions(attempts=1)` prevents duplicate nested retries.
+        """
         if not self._api_key:
             raise ProviderError(
                 "Gemini API key is missing. Set GEMINI_API_KEY in your .env file."
@@ -50,7 +73,12 @@ class GeminiProvider(BaseProvider):
                 "Gemini model is not configured. Set GEMINI_MODEL in your .env file."
             )
         if self._client is None:
-            self._client = genai.Client(api_key=self._api_key)
+            self._client = genai.Client(
+                api_key=self._api_key,
+                http_options=types.HttpOptions(
+                    retry_options=types.HttpRetryOptions(attempts=1)
+                ),
+            )
         return self._client
 
     @staticmethod
@@ -85,39 +113,110 @@ class GeminiProvider(BaseProvider):
         )
         return contents, config
 
+    def _compute_backoff(self, attempt: int) -> float:
+        """Compute exponential backoff delay with random jitter for a retry."""
+        base = self._initial_delay * (2 ** (attempt - 1))
+        return base + random.uniform(0.0, self._jitter)
+
+    @staticmethod
+    def _is_retryable_exception(exc: Exception) -> bool:
+        """Return True only for transient API or network/timeout errors."""
+        if isinstance(exc, genai_errors.APIError):
+            code = getattr(exc, "code", None)
+            if code in PERMANENT_STATUS_CODES:
+                return False
+            return code in RETRYABLE_STATUS_CODES
+        return isinstance(exc, (TimeoutError, ConnectionError, OSError))
+
+    def _format_api_error(self, exc: genai_errors.APIError) -> ProviderError:
+        """Map a Gemini APIError to a clear, user-friendly ProviderError."""
+        code = getattr(exc, "code", None)
+        if code in (401, 403):
+            return ProviderError(
+                f"Gemini authentication failed (HTTP {code}). "
+                "Verify GEMINI_API_KEY in your .env file."
+            )
+        if code in (400, 404):
+            return ProviderError(
+                f"Gemini model '{self._model}' is unavailable or invalid (HTTP {code}). "
+                "Verify GEMINI_MODEL in your .env file."
+            )
+        if code == 429:
+            return ProviderError(
+                "Gemini rate limit or quota exceeded (HTTP 429). "
+                "Please wait a moment and try again."
+            )
+        if code in (500, 502, 503, 504):
+            return ProviderError(
+                f"Gemini service is temporarily overloaded or unavailable (HTTP {code}). "
+                "Please try again in a moment."
+            )
+        return ProviderError(
+            f"Gemini API request failed (HTTP {code or 'unknown'})."
+        )
+
+    def _format_unexpected_error(self, exc: Exception) -> ProviderError:
+        """Map non-API exceptions to a clear ProviderError without leaking secrets."""
+        if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+            return ProviderError(
+                f"Network problem while contacting Gemini ({type(exc).__name__}). "
+                "Check your internet connection and try again."
+            )
+        return ProviderError(
+            f"Unexpected error calling Gemini ({type(exc).__name__})."
+        )
+
     def generate(self, messages: Sequence[ChatMessage]) -> ProviderResponse:
-        """Send conversation messages to the Gemini API via `google-genai`."""
+        """Send conversation messages to the Gemini API with bounded retries."""
         if not messages:
             raise ProviderError("Cannot generate a response from empty messages.")
 
         client = self._get_client()
         contents, config = self._build_payload(messages)
 
-        try:
-            response = client.models.generate_content(
-                model=self._model,
-                contents=contents,
-                config=config,
-            )
-        except genai_errors.APIError as exc:
-            code = getattr(exc, "code", None)
-            if code in (400, 404):
-                raise ProviderError(
-                    f"Gemini API error ({code}) for model '{self._model}'. "
-                    "Verify GEMINI_MODEL and your request parameters."
-                ) from exc
-            if code in (401, 403):
-                raise ProviderError(
-                    f"Gemini authentication failed ({code}). "
-                    "Verify GEMINI_API_KEY in your .env file."
-                ) from exc
-            raise ProviderError(
-                f"Gemini API request failed (status={code or 'unknown'})."
-            ) from exc
-        except Exception as exc:
-            raise ProviderError(
-                f"Unexpected error calling Gemini ({type(exc).__name__})."
-            ) from exc
+        last_exc: Exception | None = None
+        for attempt in range(1, self._max_attempts + 1):
+            try:
+                response = client.models.generate_content(
+                    model=self._model,
+                    contents=contents,
+                    config=config,
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                status = getattr(exc, "code", None)
+                detail = getattr(exc, "message", None) or str(exc)
+
+                if self._is_retryable_exception(exc) and attempt < self._max_attempts:
+                    delay = self._compute_backoff(attempt)
+                    self._logger.warning(
+                        "Gemini temporary failure (attempt %d/%d, status=%s, type=%s): %s. "
+                        "Retrying in %.2fs.",
+                        attempt,
+                        self._max_attempts,
+                        status or "n/a",
+                        type(exc).__name__,
+                        detail,
+                        delay,
+                    )
+                    self._sleep(delay)
+                    continue
+
+                self._logger.error(
+                    "Gemini request failed (attempt %d/%d, status=%s, type=%s): %s",
+                    attempt,
+                    self._max_attempts,
+                    status or "n/a",
+                    type(exc).__name__,
+                    detail,
+                )
+                if isinstance(exc, genai_errors.APIError):
+                    raise self._format_api_error(exc) from exc
+                raise self._format_unexpected_error(exc) from exc
+        else:  # pragma: no cover - defensive guard
+            assert last_exc is not None
+            raise self._format_unexpected_error(last_exc)
 
         text = getattr(response, "text", None)
         if not text or not str(text).strip():
