@@ -1,1 +1,1 @@
-"""Configuration package for NOVA settings and logging."""
+"""Configuration package for ZETRO settings and logging."""

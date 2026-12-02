@@ -1,6 +1,6 @@
-# NOVA Architecture Overview
+# ZETRO Architecture Overview
 
-NOVA is designed as a modular personal desktop AI agent for Windows 10.
+ZETRO is designed as a modular personal desktop AI agent for Windows 10.
 The architecture separates AI reasoning, model routing, tool execution,
 memory, security, and the user interface so each layer can be built and
 tested independently.
@@ -15,5 +15,5 @@ tested independently.
 - `security/`: Path allowlisting, permission checks, and user confirmation prompts for destructive actions.
 - `interface/`: Future PySide6 native desktop GUI and voice I/O.
 - `tests/`: Automated unit and integration tests using `pytest`.
-- `logs/`: Rotating application logs (`nova.log`).
+- `logs/`: Rotating application logs (`zetro.log`).
 - `docs/`: Architecture notes and user guides.

@@ -1,6 +1,6 @@
-# NOVA — Modular Personal Desktop AI Agent
+# ZETRO — Modular Personal Desktop AI Agent
 
-NOVA is a modular personal desktop AI assistant being built incrementally in Python for Windows 10.
+ZETRO is a modular personal desktop AI assistant being built incrementally in Python for Windows 10.
 This repository currently contains the **project foundation**: directory structure, configuration management, logging, an offline health check, and initial unit tests.
 
 ## Project Structure
@@ -14,7 +14,7 @@ This repository currently contains the **project foundation**: directory structu
 - `security/` — Future permission checks, path restrictions, and confirmation prompts.
 - `interface/` — Future PySide6 desktop GUI and voice interface.
 - `tests/` — Unit and integration tests (`test_setup.py`).
-- `logs/` — Application log files (`nova.log`, ignored by Git).
+- `logs/` — Application log files (`zetro.log`, ignored by Git).
 - `docs/` — Project documentation (`architecture.md`).
 - `requirements.txt` — Python dependencies for the current phase.
 - `.env.example` — Template for environment variables and API keys.
@@ -58,7 +58,7 @@ Copy `.env.example` to `.env` when you are ready to add API keys or customize se
 Copy-Item .env.example .env
 ```
 
-### 5. Run NOVA and the Health Check
+### 5. Run ZETRO and the Health Check
 
 Run the offline health check:
 

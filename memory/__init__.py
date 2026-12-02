@@ -1,1 +1,1 @@
-"""Persistent memory package (SQLite storage for NOVA)."""
+"""Persistent memory package (SQLite storage for ZETRO)."""

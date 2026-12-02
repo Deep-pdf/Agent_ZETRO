@@ -1,7 +1,7 @@
-"""Logging configuration for NOVA.
+"""Logging configuration for ZETRO.
 
 Sets up console output and a rotating file handler under the configured log
-directory (`logs/nova.log` by default).
+directory (`logs/zetro.log` by default).
 """
 
 from __future__ import annotations
@@ -19,9 +19,9 @@ DEFAULT_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 def setup_logging(
     log_level: str = "INFO",
     log_dir: Path | None = None,
-    log_filename: str = "nova.log",
+    log_filename: str = "zetro.log",
 ) -> logging.Logger:
-    """Configure root logging for NOVA and return the application logger.
+    """Configure root logging for ZETRO and return the application logger.
 
     Args:
         log_level: Logging level name (e.g. 'INFO', 'DEBUG').
@@ -29,7 +29,7 @@ def setup_logging(
         log_filename: Name of the rotating log file.
 
     Returns:
-        The configured `'nova'` logger instance.
+        The configured `'zetro'` logger instance.
     """
     normalized_level = log_level.upper()
     if normalized_level not in VALID_LOG_LEVELS:
@@ -64,4 +64,4 @@ def setup_logging(
         file_handler.setFormatter(formatter)
         root_logger.addHandler(file_handler)
 
-    return logging.getLogger("nova")
+    return logging.getLogger("zetro")

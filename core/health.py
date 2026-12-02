@@ -1,4 +1,4 @@
-"""Offline health check for the NOVA project foundation.
+"""Offline health check for the ZETRO project foundation.
 
 Verifies Python version, required project directories, and configuration
 validity without making any external network or AI API calls.
@@ -36,7 +36,7 @@ class HealthCheckItem:
 
 @dataclass(frozen=True)
 class HealthReport:
-    """Aggregated health check report for NOVA."""
+    """Aggregated health check report for ZETRO."""
 
     checks: tuple[HealthCheckItem, ...]
 
@@ -47,7 +47,7 @@ class HealthReport:
 
     def format_report(self) -> str:
         """Return a human-readable multi-line summary of the health check."""
-        lines: list[str] = ["NOVA Health Check Report", "-" * 40]
+        lines: list[str] = ["ZETRO Health Check Report", "-" * 40]
         for item in self.checks:
             status = "PASS" if item.passed else "FAIL"
             lines.append(f"[{status}] {item.name}: {item.message}")

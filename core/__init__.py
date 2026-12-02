@@ -1,1 +1,1 @@
-"""Core package for NOVA agent orchestration, model routing, and health checks."""
+"""Core package for ZETRO agent orchestration, model routing, and health checks."""

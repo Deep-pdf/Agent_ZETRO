@@ -1,4 +1,4 @@
-"""Application settings for NOVA.
+"""Application settings for ZETRO.
 
 Loads configuration from environment variables and an optional `.env` file
 located at the project root. Secrets such as API keys are never hardcoded.
@@ -31,14 +31,14 @@ def _parse_allowed_dirs(raw_value: str | None, default_dir: Path) -> tuple[Path,
 
 @dataclass(frozen=True)
 class Settings:
-    """Immutable runtime configuration for NOVA."""
+    """Immutable runtime configuration for ZETRO."""
 
-    app_name: str = "NOVA"
+    app_name: str = "ZETRO"
     environment: str = "development"
     log_level: str = "INFO"
     base_dir: Path = BASE_DIR
     log_dir: Path = BASE_DIR / "logs"
-    db_path: Path = BASE_DIR / "memory" / "nova_memory.sqlite3"
+    db_path: Path = BASE_DIR / "memory" / "zetro_memory.sqlite3"
     allowed_dirs: tuple[Path, ...] = field(default_factory=lambda: (BASE_DIR,))
 
     # Cloud AI provider (OpenAI)
@@ -62,7 +62,7 @@ class Settings:
         errors: list[str] = []
         if self.log_level.upper() not in VALID_LOG_LEVELS:
             errors.append(
-                f"Invalid NOVA_LOG_LEVEL '{self.log_level}'. "
+                f"Invalid ZETRO_LOG_LEVEL '{self.log_level}'. "
                 f"Expected one of: {', '.join(sorted(VALID_LOG_LEVELS))}."
             )
         if not self.base_dir.exists():
@@ -85,20 +85,20 @@ def get_settings(env_file: Path | None = None) -> Settings:
     if target_env.exists():
         load_dotenv(dotenv_path=target_env, override=False)
 
-    log_dir_raw = os.getenv("NOVA_LOG_DIR")
-    db_path_raw = os.getenv("NOVA_DB_PATH")
-    require_confirm_raw = os.getenv("NOVA_REQUIRE_CONFIRMATION", "true").strip().lower()
+    log_dir_raw = os.getenv("ZETRO_LOG_DIR")
+    db_path_raw = os.getenv("ZETRO_DB_PATH")
+    require_confirm_raw = os.getenv("ZETRO_REQUIRE_CONFIRMATION", "true").strip().lower()
 
     return Settings(
-        app_name=os.getenv("NOVA_APP_NAME", "NOVA").strip() or "NOVA",
-        environment=os.getenv("NOVA_ENV", "development").strip() or "development",
-        log_level=os.getenv("NOVA_LOG_LEVEL", "INFO").strip().upper() or "INFO",
+        app_name=os.getenv("ZETRO_APP_NAME", "ZETRO").strip() or "ZETRO",
+        environment=os.getenv("ZETRO_ENV", "development").strip() or "development",
+        log_level=os.getenv("ZETRO_LOG_LEVEL", "INFO").strip().upper() or "INFO",
         base_dir=BASE_DIR,
         log_dir=Path(log_dir_raw).expanduser().resolve() if log_dir_raw else BASE_DIR / "logs",
         db_path=Path(db_path_raw).expanduser().resolve()
         if db_path_raw
-        else BASE_DIR / "memory" / "nova_memory.sqlite3",
-        allowed_dirs=_parse_allowed_dirs(os.getenv("NOVA_ALLOWED_DIRS"), BASE_DIR),
+        else BASE_DIR / "memory" / "zetro_memory.sqlite3",
+        allowed_dirs=_parse_allowed_dirs(os.getenv("ZETRO_ALLOWED_DIRS"), BASE_DIR),
         openai_api_key=os.getenv("OPENAI_API_KEY") or None,
         openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini",
         ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip()

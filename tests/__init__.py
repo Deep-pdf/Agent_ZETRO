@@ -1,1 +1,1 @@
-"""Test suite package for NOVA."""
+"""Test suite package for ZETRO."""

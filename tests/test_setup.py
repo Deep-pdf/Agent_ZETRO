@@ -1,4 +1,4 @@
-"""Basic unit tests for the NOVA project foundation."""
+"""Basic unit tests for the ZETRO project foundation."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from main import main
 
 
 def test_package_imports() -> None:
-    """Verify all top-level NOVA packages can be imported cleanly."""
+    """Verify all top-level ZETRO packages can be imported cleanly."""
     packages = (
         "config",
         "core",
@@ -33,7 +33,7 @@ def test_default_settings_are_valid(tmp_path: Path) -> None:
     missing_env = tmp_path / "nonexistent.env"
     settings = get_settings(env_file=missing_env)
 
-    assert settings.app_name == "NOVA"
+    assert settings.app_name == "ZETRO"
     assert settings.base_dir == BASE_DIR
     assert settings.validate() == []
     assert settings.require_confirmation is True
@@ -54,9 +54,13 @@ def test_logging_setup_creates_log_file(tmp_path: Path) -> None:
     logger = setup_logging(log_level="INFO", log_dir=tmp_path, log_filename="test.log")
     logger.info("Foundation test log entry")
 
-    # Flush/close handlers before reading on Windows
-    for handler in list(logger.parent.handlers) if logger.parent else []:
-        handler.flush()
+    # Flush and close handlers before reading on Windows
+    root_logger = logger.parent
+    if root_logger:
+        for handler in list(root_logger.handlers):
+            handler.flush()
+            root_logger.removeHandler(handler)
+            handler.close()
 
     log_file = tmp_path / "test.log"
     assert log_file.is_file()
