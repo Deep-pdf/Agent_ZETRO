@@ -27,9 +27,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--provider",
-        choices=("cloud", "local"),
+        choices=("gemini", "openai", "ollama", "cloud", "local"),
         default=None,
-        help="Override ZETRO_PROVIDER for this session ('cloud' or 'local').",
+        help="Override ZETRO_PROVIDER for this session ('gemini', 'openai', or 'ollama').",
     )
     return parser.parse_args(argv)
 
@@ -38,11 +38,12 @@ def _print_help() -> None:
     """Print available interactive terminal commands."""
     print(
         "\nAvailable commands:\n"
-        "  /provider cloud   Switch to OpenAI cloud model\n"
-        "  /provider local   Switch to Ollama local model\n"
-        "  /clear            Clear current session conversation history\n"
-        "  /help             Show this help message\n"
-        "  exit | quit       Exit ZETRO\n"
+        "  /provider gemini   Switch to Google Gemini cloud model\n"
+        "  /provider openai   Switch to OpenAI cloud model\n"
+        "  /provider ollama   Switch to Ollama local model\n"
+        "  /clear             Clear current session conversation history\n"
+        "  /help              Show this help message\n"
+        "  exit | quit        Exit ZETRO\n"
     )
 
 
@@ -84,7 +85,7 @@ def run_terminal_chat(brain: ZetroBrain) -> int:
                 print(
                     f"Active provider: {brain.active_provider_name} "
                     f"(model: {brain.active_model_name}). "
-                    "Usage: /provider cloud | /provider local\n"
+                    "Usage: /provider gemini | /provider openai | /provider ollama\n"
                 )
                 continue
             try:

@@ -10,6 +10,7 @@ This repository currently includes **Phase 1 (Foundation)** and **Phase 2 (Dual 
 - `core/` — AI provider router (`router.py`), conversation engine (`brain.py`), and offline health check (`health.py`).
 - `providers/` — Interchangeable AI providers:
   - `base_provider.py` — Common interface (`BaseProvider`, `ChatMessage`, `ProviderResponse`, `ProviderError`).
+  - `gemini_provider.py` — Cloud AI using Google's official `google-genai` Python SDK.
   - `openai_provider.py` — Cloud AI using the official OpenAI Python SDK and Responses API.
   - `ollama_provider.py` — Local AI using Ollama's local HTTP API (`/api/chat`) via Python's standard library.
 - `tools/` — Future desktop (PyAutoGUI), browser (Playwright), file, and coding tools.
@@ -19,7 +20,7 @@ This repository currently includes **Phase 1 (Foundation)** and **Phase 2 (Dual 
 - `tests/` — Unit tests (`test_setup.py`, `test_providers.py`, `test_router_brain.py`).
 - `logs/` — Application log files (`zetro.log`, ignored by Git).
 - `docs/` — Project documentation (`architecture.md`).
-- `requirements.txt` — Python dependencies (`python-dotenv`, `pytest`, `openai`).
+- `requirements.txt` — Python dependencies (`python-dotenv`, `pytest`, `openai`, `google-genai`).
 - `.env.example` — Template for environment variables and API keys.
 - `.gitignore` — Excludes `.env`, virtual environments, caches, and logs from Git.
 
@@ -56,12 +57,14 @@ Copy `.env.example` to `.env` (never commit `.env` to Git):
 Copy-Item .env.example .env
 ```
 
-Edit `.env` to choose your default provider (`local` or `cloud`) and configure credentials/models:
+Edit `.env` to choose your default provider (`ollama`, `openai`, or `gemini`) and configure credentials/models:
 
 ```env
-ZETRO_PROVIDER=local
+ZETRO_PROVIDER=ollama
 OPENAI_API_KEY=your_openai_api_key_here
 OPENAI_MODEL=gpt-4o-mini
+GEMINI_API_KEY=your_gemini_api_key_here
+GEMINI_MODEL=gemini-2.5-flash
 OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=llama3.2
 ```
@@ -75,10 +78,10 @@ OLLAMA_MODEL=llama3.2
    ```
 3. Ensure Ollama is running (starts automatically on Windows, or run `ollama serve`).
 
-### 5. Cloud AI Setup (OpenAI)
+### 5. Cloud AI Setup (OpenAI / Google Gemini)
 
-1. Set `OPENAI_API_KEY` in `.env` to your OpenAI API key.
-2. Set `ZETRO_PROVIDER=cloud` in `.env` (or pass `--provider cloud` at startup).
+- **OpenAI:** Set `OPENAI_API_KEY` and `OPENAI_MODEL` in `.env`, then set `ZETRO_PROVIDER=openai` (or pass `--provider openai`).
+- **Google Gemini:** Set `GEMINI_API_KEY` and `GEMINI_MODEL` in `.env`, then set `ZETRO_PROVIDER=gemini` (or pass `--provider gemini`).
 
 ---
 
@@ -99,14 +102,16 @@ python main.py
 Override the provider for a single session:
 
 ```powershell
-python main.py --provider cloud
-python main.py --provider local
+python main.py --provider gemini
+python main.py --provider openai
+python main.py --provider ollama
 ```
 
 ### Terminal Chat Commands
 
-- `/provider cloud` — Switch to the OpenAI cloud provider
-- `/provider local` — Switch to the Ollama local provider
+- `/provider gemini` — Switch to the Google Gemini cloud provider
+- `/provider openai` — Switch to the OpenAI cloud provider
+- `/provider ollama` — Switch to the Ollama local provider
 - `/clear` — Clear the current session's conversation history
 - `/help` — Show available commands
 - `exit` or `quit` — Exit ZETRO

@@ -15,7 +15,9 @@ BASE_DIR: Path = Path(__file__).resolve().parent.parent
 VALID_LOG_LEVELS: frozenset[str] = frozenset(
     {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 )
-VALID_PROVIDERS: frozenset[str] = frozenset({"cloud", "local"})
+VALID_PROVIDERS: frozenset[str] = frozenset(
+    {"gemini", "openai", "ollama", "cloud", "local"}
+)
 
 
 def _parse_allowed_dirs(raw_value: str | None, default_dir: Path) -> tuple[Path, ...]:
@@ -37,7 +39,7 @@ class Settings:
     app_name: str = "ZETRO"
     environment: str = "development"
     log_level: str = "INFO"
-    provider: str = "local"
+    provider: str = "ollama"
     base_dir: Path = BASE_DIR
     log_dir: Path = BASE_DIR / "logs"
     db_path: Path = BASE_DIR / "memory" / "zetro_memory.sqlite3"
@@ -46,6 +48,10 @@ class Settings:
     # Cloud AI provider (OpenAI)
     openai_api_key: str | None = field(default=None, repr=False)
     openai_model: str = "gpt-4o-mini"
+
+    # Cloud AI provider (Google Gemini)
+    gemini_api_key: str | None = field(default=None, repr=False)
+    gemini_model: str = ""
 
     # Local AI provider (Ollama)
     ollama_base_url: str = "http://localhost:11434"
@@ -58,6 +64,11 @@ class Settings:
     def has_openai_key(self) -> bool:
         """Return True if a non-empty OpenAI API key is configured."""
         return bool(self.openai_api_key and self.openai_api_key.strip())
+
+    @property
+    def has_gemini_key(self) -> bool:
+        """Return True if a non-empty Gemini API key is configured."""
+        return bool(self.gemini_api_key and self.gemini_api_key.strip())
 
     def validate(self) -> list[str]:
         """Validate configuration values and return a list of error messages."""
@@ -100,7 +111,7 @@ def get_settings(env_file: Path | None = None) -> Settings:
         app_name=os.getenv("ZETRO_APP_NAME", "ZETRO").strip() or "ZETRO",
         environment=os.getenv("ZETRO_ENV", "development").strip() or "development",
         log_level=os.getenv("ZETRO_LOG_LEVEL", "INFO").strip().upper() or "INFO",
-        provider=os.getenv("ZETRO_PROVIDER", "local").strip().lower() or "local",
+        provider=os.getenv("ZETRO_PROVIDER", "ollama").strip().lower() or "ollama",
         base_dir=BASE_DIR,
         log_dir=Path(log_dir_raw).expanduser().resolve() if log_dir_raw else BASE_DIR / "logs",
         db_path=Path(db_path_raw).expanduser().resolve()
@@ -109,6 +120,8 @@ def get_settings(env_file: Path | None = None) -> Settings:
         allowed_dirs=_parse_allowed_dirs(os.getenv("ZETRO_ALLOWED_DIRS"), BASE_DIR),
         openai_api_key=os.getenv("OPENAI_API_KEY") or None,
         openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini",
+        gemini_api_key=os.getenv("GEMINI_API_KEY") or None,
+        gemini_model=os.getenv("GEMINI_MODEL", "").strip(),
         ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip()
         or "http://localhost:11434",
         ollama_model=os.getenv("OLLAMA_MODEL", "llama3.2").strip() or "llama3.2",

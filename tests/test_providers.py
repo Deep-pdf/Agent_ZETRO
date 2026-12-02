@@ -10,7 +10,10 @@ import urllib.error
 
 import pytest
 
+from google.genai import errors as genai_errors
+
 from providers.base_provider import ChatMessage, ProviderError
+from providers.gemini_provider import GeminiProvider
 from providers.ollama_provider import OllamaProvider
 from providers.openai_provider import OpenAIProvider
 
@@ -90,3 +93,74 @@ def test_ollama_provider_http_error_raises_clear_error() -> None:
     with patch("urllib.request.urlopen", side_effect=http_err):
         with pytest.raises(ProviderError, match="HTTP 404"):
             provider.generate([ChatMessage(role="user", content="Hi")])
+
+
+def test_gemini_provider_success_with_mock() -> None:
+    """Verify GeminiProvider converts history and returns normalized output."""
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = SimpleNamespace(
+        text="Hello from mocked Gemini!"
+    )
+
+    provider = GeminiProvider(
+        api_key="test-gemini-key",
+        model="gemini-2.5-flash",
+        client=mock_client,
+    )
+    response = provider.generate(
+        [
+            ChatMessage(role="system", content="Be concise."),
+            ChatMessage(role="user", content="Hi"),
+            ChatMessage(role="assistant", content="Hello!"),
+            ChatMessage(role="user", content="How are you?"),
+        ]
+    )
+
+    assert response.provider == "gemini"
+    assert response.model == "gemini-2.5-flash"
+    assert response.content == "Hello from mocked Gemini!"
+
+    call_kwargs = mock_client.models.generate_content.call_args.kwargs
+    assert call_kwargs["model"] == "gemini-2.5-flash"
+    assert [c.role for c in call_kwargs["contents"]] == ["user", "model", "user"]
+    assert call_kwargs["config"].system_instruction == "Be concise."
+
+
+def test_gemini_provider_missing_api_key() -> None:
+    """Verify GeminiProvider raises ProviderError when GEMINI_API_KEY is missing."""
+    provider = GeminiProvider(api_key=None, model="gemini-2.5-flash")
+    with pytest.raises(ProviderError, match="Gemini API key is missing"):
+        provider.generate([ChatMessage(role="user", content="Hi")])
+
+
+def test_gemini_provider_missing_or_invalid_model() -> None:
+    """Verify GeminiProvider handles empty model names and API 404 model errors."""
+    empty_model_provider = GeminiProvider(api_key="test-key", model="")
+    with pytest.raises(ProviderError, match="Gemini model is not configured"):
+        empty_model_provider.generate([ChatMessage(role="user", content="Hi")])
+
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = genai_errors.APIError(
+        404, {"error": {"message": "Model not found"}}, None
+    )
+    invalid_model_provider = GeminiProvider(
+        api_key="test-key",
+        model="gemini-nonexistent",
+        client=mock_client,
+    )
+    with pytest.raises(ProviderError, match="Gemini API error \\(404\\)"):
+        invalid_model_provider.generate([ChatMessage(role="user", content="Hi")])
+
+
+def test_gemini_provider_network_or_api_error() -> None:
+    """Verify GeminiProvider handles unexpected network/SDK errors gracefully."""
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = ConnectionError("Network down")
+
+    provider = GeminiProvider(
+        api_key="test-key",
+        model="gemini-2.5-flash",
+        client=mock_client,
+    )
+    with pytest.raises(ProviderError, match="Unexpected error calling Gemini"):
+        provider.generate([ChatMessage(role="user", content="Hi")])

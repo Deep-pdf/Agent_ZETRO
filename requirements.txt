@@ -2,8 +2,9 @@
 python-dotenv>=1.0.0
 pytest>=8.0.0
 
-# Phase 2: Cloud AI provider (Ollama uses Python standard library urllib)
+# Phase 2+: AI providers (Ollama uses Python standard library urllib)
 openai>=1.0.0
+google-genai>=1.0.0
 
 # Planned future phase dependencies (uncomment as each module is implemented):
 # pyautogui>=0.9.54      # Desktop automation

@@ -1,4 +1,4 @@
-"""Unit tests for AIRouter, ZetroBrain, and terminal chat commands."""
+"""Unit tests for AIRouter, ZetroBrain, and provider switching."""
 
 from __future__ import annotations
 
@@ -42,24 +42,26 @@ class _StubProvider(BaseProvider):
         return ProviderResponse(content=self._reply, model=self._model, provider=self._name)
 
 
+def _make_stub_map() -> dict[str, _StubProvider]:
+    return {
+        "gemini": _StubProvider("gemini", "gemini-2.5-flash", reply="Gemini reply"),
+        "openai": _StubProvider("cloud", "gpt-4o-mini", reply="OpenAI reply"),
+        "ollama": _StubProvider("local", "llama3.2", reply="Ollama reply"),
+    }
+
+
 def test_router_selects_configured_provider() -> None:
-    """Verify AIRouter selects 'local' or 'cloud' based on settings."""
-    local_stub = _StubProvider("local", "llama3.2")
-    cloud_stub = _StubProvider("cloud", "gpt-4o-mini")
+    """Verify AIRouter selects 'gemini', 'openai', 'ollama' and legacy aliases."""
+    stubs = _make_stub_map()
 
-    router_local = AIRouter(
-        Settings(provider="local"),
-        providers={"local": local_stub, "cloud": cloud_stub},
-    )
-    assert router_local.active_mode == "local"
-    assert router_local.get_provider() is local_stub
+    for mode in ("gemini", "openai", "ollama"):
+        router = AIRouter(Settings(provider=mode), providers=stubs)
+        assert router.active_mode == mode
+        assert router.get_provider() is stubs[mode]
 
-    router_cloud = AIRouter(
-        Settings(provider="cloud"),
-        providers={"local": local_stub, "cloud": cloud_stub},
-    )
-    assert router_cloud.active_mode == "cloud"
-    assert router_cloud.get_provider() is cloud_stub
+    # Legacy Phase 2 aliases still resolve cleanly
+    assert AIRouter(Settings(provider="local"), providers=stubs).active_mode == "ollama"
+    assert AIRouter(Settings(provider="cloud"), providers=stubs).active_mode == "openai"
 
 
 def test_router_rejects_invalid_provider() -> None:
@@ -69,43 +71,46 @@ def test_router_rejects_invalid_provider() -> None:
 
 
 def test_brain_maintains_conversation_history_and_switches() -> None:
-    """Verify ZetroBrain keeps session history and supports switching providers."""
-    local_stub = _StubProvider("local", "llama3.2", reply="Local reply")
-    cloud_stub = _StubProvider("cloud", "gpt-4o-mini", reply="Cloud reply")
-    router = AIRouter(
-        Settings(provider="local"),
-        providers={"local": local_stub, "cloud": cloud_stub},
-    )
+    """Verify ZetroBrain keeps session history across ollama -> gemini -> openai."""
+    stubs = _make_stub_map()
+    router = AIRouter(Settings(provider="ollama"), providers=stubs)
     brain = ZetroBrain(router, system_prompt="System prompt")
 
     r1 = brain.ask("First question")
-    assert r1.content == "Local reply"
+    assert r1.content == "Ollama reply"
 
-    switch_msg = brain.switch_provider("cloud")
-    assert "cloud" in switch_msg
+    switch_gemini = brain.switch_provider("gemini")
+    assert "gemini" in switch_gemini
     r2 = brain.ask("Second question")
-    assert r2.content == "Cloud reply"
+    assert r2.content == "Gemini reply"
 
-    # System + 2 user turns + 2 assistant turns = 5 messages
-    assert len(brain.history) == 5
+    switch_openai = brain.switch_provider("openai")
+    assert "gpt-4o-mini" in switch_openai
+    r3 = brain.ask("Third question")
+    assert r3.content == "OpenAI reply"
+
+    # System + 3 user turns + 3 assistant turns = 7 messages
+    assert len(brain.history) == 7
     assert [m.role for m in brain.history] == [
         "system",
         "user",
         "assistant",
         "user",
         "assistant",
+        "user",
+        "assistant",
     ]
-    # Cloud provider received full prior context
-    assert len(cloud_stub.calls[0]) == 4
+    # Gemini received prior Ollama turn; OpenAI received both prior turns
+    assert len(stubs["gemini"].calls[0]) == 4
+    assert len(stubs["openai"].calls[0]) == 6
 
 
 def test_brain_rolls_back_user_turn_on_provider_error() -> None:
     """Verify failed provider calls do not leave dangling user turns in history."""
-    failing_stub = _StubProvider("local", "llama3.2", should_fail=True)
-    router = AIRouter(
-        Settings(provider="local"),
-        providers={"local": failing_stub, "cloud": _StubProvider("cloud", "gpt-4o-mini")},
-    )
+    failing_stub = _StubProvider("gemini", "gemini-2.5-flash", should_fail=True)
+    stubs = _make_stub_map()
+    stubs["gemini"] = failing_stub
+    router = AIRouter(Settings(provider="gemini"), providers=stubs)
     brain = ZetroBrain(router, system_prompt="System")
 
     with pytest.raises(ProviderError, match="failed intentionally"):

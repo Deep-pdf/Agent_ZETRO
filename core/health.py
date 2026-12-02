@@ -115,13 +115,27 @@ def run_health_check(settings: Settings | None = None) -> HealthReport:
     openai_status = (
         f"Configured (model: {active_settings.openai_model})"
         if active_settings.has_openai_key
-        else "Not configured (optional until cloud AI is enabled)"
+        else "Not configured (optional until OpenAI is used)"
     )
     checks.append(
         HealthCheckItem(
             name="OpenAI Config",
             passed=True,
             message=openai_status,
+        )
+    )
+
+    gemini_model_label = active_settings.gemini_model or "not set"
+    gemini_status = (
+        f"Configured (model: {gemini_model_label})"
+        if active_settings.has_gemini_key
+        else f"Not configured (optional until Gemini is used; model: {gemini_model_label})"
+    )
+    checks.append(
+        HealthCheckItem(
+            name="Gemini Config",
+            passed=True,
+            message=gemini_status,
         )
     )
 
@@ -136,7 +150,8 @@ def run_health_check(settings: Settings | None = None) -> HealthReport:
     checks.append(
         HealthCheckItem(
             name="Active Provider",
-            passed=active_settings.provider.lower() in {"cloud", "local"},
+            passed=active_settings.provider.lower()
+            in {"gemini", "openai", "ollama", "cloud", "local"},
             message=f"Selected mode: {active_settings.provider}",
         )
     )
