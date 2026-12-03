@@ -60,8 +60,8 @@ class ThemeConfig:
     preset: str = "phosphor_green"
     brightness: int = 100  # 60..120
     crt_effects_enabled: bool = True
-    scanline_intensity: int = 28  # 0..80
-    flicker_enabled: bool = True
+    scanline_intensity: int = 24  # 0..80
+    flicker_enabled: bool = False
     typing_animation_enabled: bool = True
     sound_effects_enabled: bool = False
 
