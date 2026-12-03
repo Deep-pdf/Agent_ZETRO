@@ -9,7 +9,7 @@ import sys
 import time
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QTextCursor
+from PySide6.QtGui import QColor, QPainter, QPaintEvent, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSplitter,
     QTextEdit,
@@ -34,6 +35,70 @@ from core.brain import ZetroBrain
 from core.discovery import ConnectionStatus, DiscoverySnapshot
 from interface.theme import ThemeConfig
 from memory.manager import MemoryManager
+from voice.audio import list_microphones
+from voice.config import VoiceSettings
+from voice.tts import LocalTTS
+
+
+class WaveformBar(QWidget):
+    """Lightweight Fallout-style phosphor waveform visualizer for voice I/O."""
+
+    def __init__(self, theme: ThemeConfig, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = theme
+        self._level = 0.0
+        self._active = False
+        self._phase = 0
+        self.setFixedSize(110, 22)
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(90)
+        self._anim_timer.timeout.connect(self._on_tick)
+
+    def apply_theme(self, theme: ThemeConfig) -> None:
+        self._theme = theme
+        self.update()
+
+    def set_active(self, active: bool, level: float = 0.35) -> None:
+        self._active = active
+        self._level = max(0.05, min(1.0, level))
+        if active:
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+        else:
+            self._anim_timer.stop()
+            self._level = 0.0
+        self.update()
+
+    def set_level(self, level: float) -> None:
+        self._level = max(0.05, min(1.0, level))
+        self.update()
+
+    def _on_tick(self) -> None:
+        self._phase = (self._phase + 1) % 12
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        painter = QPainter(self)
+        p = self._theme.get_palette()
+        bars = 14
+        bar_w = 5
+        gap = 3
+        h = self.height() - 4
+
+        for i in range(bars):
+            if self._active:
+                wave = 0.4 + 0.6 * abs(((i + self._phase) % 6) - 3) / 3.0
+                bar_h = max(3, int(h * self._level * wave))
+                color = QColor(p.primary)
+            else:
+                bar_h = 3
+                color = QColor(p.muted)
+            x = i * (bar_w + gap)
+            y = (self.height() - bar_h) // 2
+            painter.fillRect(x, y, bar_w, bar_h, color)
+
+        painter.end()
 
 
 class TerminalScreen(QWidget):
@@ -41,6 +106,10 @@ class TerminalScreen(QWidget):
 
     send_requested = Signal(str)
     clear_requested = Signal()
+    ptt_clicked = Signal()
+    continuous_toggled = Signal()
+    stop_speaking_clicked = Signal()
+    mute_toggled = Signal()
 
     _SPINNER_FRAMES = ("|", "/", "-", "\\")
 
@@ -113,6 +182,39 @@ class TerminalScreen(QWidget):
 
         root.addWidget(term_frame, stretch=1)
 
+        # Voice control strip
+        voice_frame = QFrame()
+        voice_frame.setObjectName("PipPanel")
+        voice_layout = QHBoxLayout(voice_frame)
+        voice_layout.setContentsMargins(10, 6, 10, 6)
+        voice_layout.setSpacing(8)
+
+        self.mic_button = QPushButton("[ MIC ]")
+        self.mic_button.clicked.connect(self.ptt_clicked.emit)
+        voice_layout.addWidget(self.mic_button)
+
+        self.listen_button = QPushButton("[ LISTEN: OFF ]")
+        self.listen_button.clicked.connect(self.continuous_toggled.emit)
+        voice_layout.addWidget(self.listen_button)
+
+        self.stop_voice_button = QPushButton("[ STOP VOICE ]")
+        self.stop_voice_button.setEnabled(False)
+        self.stop_voice_button.clicked.connect(self.stop_speaking_clicked.emit)
+        voice_layout.addWidget(self.stop_voice_button)
+
+        self.mute_button = QPushButton("[ MUTE: OFF ]")
+        self.mute_button.clicked.connect(self.mute_toggled.emit)
+        voice_layout.addWidget(self.mute_button)
+
+        self.waveform = WaveformBar(self._theme)
+        voice_layout.addWidget(self.waveform)
+
+        self.voice_status_label = QLabel("VOICE: STANDBY")
+        self.voice_status_label.setObjectName("HeaderSubtitle")
+        voice_layout.addWidget(self.voice_status_label, stretch=1)
+
+        root.addWidget(voice_frame)
+
         # Command prompt bar
         prompt_frame = QFrame()
         prompt_frame.setObjectName("PipPanel")
@@ -143,6 +245,8 @@ class TerminalScreen(QWidget):
     def apply_theme(self, theme: ThemeConfig) -> None:
         """Update theme configuration for terminal colors and animations."""
         self._theme = theme
+        if hasattr(self, "waveform"):
+            self.waveform.apply_theme(theme)
 
     def set_connection_meta(self, provider: str, model: str, healthy: bool = True) -> None:
         """Update the RobCo terminal header metadata."""
@@ -669,17 +773,19 @@ class ModulesScreen(QWidget):
 class SettingsScreen(QWidget):
     """Pip-Boy terminal configuration screen (never exposes API keys)."""
 
-    settings_applied = Signal(object, object)  # (Settings, ThemeConfig)
+    settings_applied = Signal(object, object, object)  # (Settings, ThemeConfig, VoiceSettings)
 
     def __init__(
         self,
         settings: Settings,
         theme: ThemeConfig,
+        voice_settings: VoiceSettings | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._settings = settings
         self._theme = theme
+        self._voice = voice_settings if voice_settings is not None else VoiceSettings()
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -690,6 +796,10 @@ class SettingsScreen(QWidget):
         header = QLabel("TERMINAL CONFIGURATION // ZTRO-01")
         header.setObjectName("SectionBracket")
         root.addWidget(header)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
 
         panel = QFrame()
         panel.setObjectName("PipPanel")
@@ -754,10 +864,58 @@ class SettingsScreen(QWidget):
         self.sound_checkbox.setChecked(self._theme.sound_effects_enabled)
         form.addRow("AUDIO FX:", self.sound_checkbox)
 
-        root.addWidget(panel)
+        # Voice Assistant Settings
+        self.voice_enabled_checkbox = QCheckBox("ENABLE LOCAL VOICE INPUT (FASTER-WHISPER)")
+        self.voice_enabled_checkbox.setChecked(self._voice.voice_enabled)
+        form.addRow("VOICE INPUT:", self.voice_enabled_checkbox)
+
+        self.tts_enabled_checkbox = QCheckBox("ENABLE SPOKEN AI RESPONSES (LOCAL TTS)")
+        self.tts_enabled_checkbox.setChecked(self._voice.tts_enabled)
+        form.addRow("VOICE OUTPUT:", self.tts_enabled_checkbox)
+
+        self.stt_model_combo = QComboBox()
+        self.stt_model_combo.addItems(["tiny.en", "base.en", "small.en", "medium.en"])
+        stt_idx = self.stt_model_combo.findText(self._voice.stt_model)
+        if stt_idx >= 0:
+            self.stt_model_combo.setCurrentIndex(stt_idx)
+        form.addRow("WHISPER MODEL:", self.stt_model_combo)
+
+        self.mic_combo = QComboBox()
+        self.mic_combo.addItem("System Default")
+        for mic in list_microphones():
+            self.mic_combo.addItem(mic.name)
+        if self._voice.microphone_device:
+            mic_idx = self.mic_combo.findText(self._voice.microphone_device)
+            if mic_idx >= 0:
+                self.mic_combo.setCurrentIndex(mic_idx)
+        form.addRow("MICROPHONE:", self.mic_combo)
+
+        self.tts_voice_combo = QComboBox()
+        available_voices = LocalTTS().list_voices()
+        if available_voices:
+            self.tts_voice_combo.addItems(available_voices)
+            v_idx = self.tts_voice_combo.findText(self._voice.tts_voice)
+            if v_idx >= 0:
+                self.tts_voice_combo.setCurrentIndex(v_idx)
+        else:
+            self.tts_voice_combo.addItem(self._voice.tts_voice)
+        form.addRow("TTS VOICE:", self.tts_voice_combo)
+
+        self.speech_speed_slider = QSlider(Qt.Orientation.Horizontal)
+        self.speech_speed_slider.setRange(60, 160)
+        self.speech_speed_slider.setValue(int(self._voice.speech_speed * 100))
+        form.addRow("SPEECH SPEED:", self.speech_speed_slider)
+
+        self.speech_volume_slider = QSlider(Qt.Orientation.Horizontal)
+        self.speech_volume_slider.setRange(0, 100)
+        self.speech_volume_slider.setValue(int(self._voice.speech_volume * 100))
+        form.addRow("SPEECH VOLUME:", self.speech_volume_slider)
+
+        scroll.setWidget(panel)
+        root.addWidget(scroll, stretch=1)
 
         note = QLabel(
-            "SECURITY NOTICE: API KEYS ARE READ FROM .ENV ONLY AND NEVER DISPLAYED OR LOGGED."
+            "SECURITY NOTICE: API KEYS ARE READ FROM .ENV ONLY. MICROPHONE AUDIO IS PROCESSED LOCALLY."
         )
         note.setObjectName("HeaderSubtitle")
         root.addWidget(note)
@@ -765,7 +923,6 @@ class SettingsScreen(QWidget):
         apply_btn = QPushButton("[ APPLY CONFIGURATION ]")
         apply_btn.clicked.connect(self._on_apply)
         root.addWidget(apply_btn, alignment=Qt.AlignmentFlag.AlignRight)
-        root.addStretch()
 
     def sync_from_settings(self, settings: Settings) -> None:
         """Update form fields when provider or model changes from the main bar."""
@@ -796,6 +953,20 @@ class SettingsScreen(QWidget):
             typing_animation_enabled=self.typing_checkbox.isChecked(),
             sound_effects_enabled=self.sound_checkbox.isChecked(),
         )
+        new_voice = VoiceSettings(
+            voice_enabled=self.voice_enabled_checkbox.isChecked(),
+            tts_enabled=self.tts_enabled_checkbox.isChecked(),
+            stt_language=self._voice.stt_language,
+            stt_model=self.stt_model_combo.currentText(),
+            tts_voice=self.tts_voice_combo.currentText(),
+            speech_speed=self.speech_speed_slider.value() / 100.0,
+            speech_volume=self.speech_volume_slider.value() / 100.0,
+            microphone_device=""
+            if self.mic_combo.currentText() == "System Default"
+            else self.mic_combo.currentText(),
+            continuous_listening_enabled=self._voice.continuous_listening_enabled,
+        )
         self._settings = new_settings
         self._theme = new_theme
-        self.settings_applied.emit(new_settings, new_theme)
+        self._voice = new_voice
+        self.settings_applied.emit(new_settings, new_theme, new_voice)

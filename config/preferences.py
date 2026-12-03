@@ -1,4 +1,4 @@
-"""Persistent user preferences for provider and model selection.
+"""Persistent user preferences for provider, model, and voice settings.
 
 Stored in a local JSON file (`memory/preferences.json` by default) so user
 selections persist across restarts without modifying `.env` or exposing secrets.
@@ -6,11 +6,12 @@ selections persist across restarts without modifying `.env` or exposing secrets.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 
 from config.settings import Settings
+from voice.config import VoiceSettings
 
 DEFAULT_PREFS_PATH = Path(__file__).resolve().parent.parent / "memory" / "preferences.json"
 
@@ -48,11 +49,70 @@ def save_user_preferences(
     prefs_path: Path = DEFAULT_PREFS_PATH,
 ) -> None:
     """Persist selected provider and model names without storing API keys."""
-    payload = {
-        "provider": settings.provider,
-        "gemini_model": settings.gemini_model,
-        "openai_model": settings.openai_model,
-        "ollama_model": settings.ollama_model,
-    }
+    existing: dict = {}
+    if prefs_path.is_file():
+        try:
+            loaded = json.loads(prefs_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, json.JSONDecodeError):
+            existing = {}
+
+    existing.update(
+        {
+            "provider": settings.provider,
+            "gemini_model": settings.gemini_model,
+            "openai_model": settings.openai_model,
+            "ollama_model": settings.ollama_model,
+        }
+    )
     prefs_path.parent.mkdir(parents=True, exist_ok=True)
-    prefs_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    prefs_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+
+
+def load_voice_preferences(prefs_path: Path = DEFAULT_PREFS_PATH) -> VoiceSettings:
+    """Load saved VoiceSettings from preferences JSON (continuous listening always starts off)."""
+    defaults = VoiceSettings()
+    if not prefs_path.is_file():
+        return defaults
+    try:
+        data = json.loads(prefs_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return defaults
+    raw = data.get("voice") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return defaults
+
+    return VoiceSettings(
+        voice_enabled=bool(raw.get("voice_enabled", defaults.voice_enabled)),
+        tts_enabled=bool(raw.get("tts_enabled", defaults.tts_enabled)),
+        stt_language=str(raw.get("stt_language", defaults.stt_language)),
+        stt_model=str(raw.get("stt_model", defaults.stt_model)),
+        tts_voice=str(raw.get("tts_voice", defaults.tts_voice)),
+        speech_speed=float(raw.get("speech_speed", defaults.speech_speed)),
+        speech_volume=float(raw.get("speech_volume", defaults.speech_volume)),
+        microphone_device=str(raw.get("microphone_device", defaults.microphone_device)),
+        # Privacy: continuous listening never auto-starts silently on launch.
+        continuous_listening_enabled=False,
+    )
+
+
+def save_voice_preferences(
+    voice_settings: VoiceSettings,
+    prefs_path: Path = DEFAULT_PREFS_PATH,
+) -> None:
+    """Persist VoiceSettings to preferences JSON (never stores audio)."""
+    existing: dict = {}
+    if prefs_path.is_file():
+        try:
+            loaded = json.loads(prefs_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, json.JSONDecodeError):
+            existing = {}
+
+    voice_dict = asdict(voice_settings)
+    voice_dict["continuous_listening_enabled"] = False
+    existing["voice"] = voice_dict
+    prefs_path.parent.mkdir(parents=True, exist_ok=True)
+    prefs_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")

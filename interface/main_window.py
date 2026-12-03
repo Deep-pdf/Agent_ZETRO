@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config.preferences import save_user_preferences
+from config.preferences import save_user_preferences, save_voice_preferences
 from config.settings import Settings
 from core.brain import ZetroBrain
 from core.discovery import (
@@ -40,8 +40,12 @@ from interface.screens import (
     TerminalScreen,
 )
 from interface.theme import ThemeConfig, build_stylesheet
-from interface.worker import ChatWorker, DiscoveryWorker
+from interface.worker import ChatWorker, DiscoveryWorker, TTSWorker, TranscriptionWorker
 from providers.base_provider import ProviderError, ProviderResponse
+from voice.audio import AudioError, AudioRecorder
+from voice.config import VoiceSettings
+from voice.stt import LocalSTT
+from voice.tts import LocalTTS
 
 
 class ZetroMainWindow(QMainWindow):
@@ -70,6 +74,10 @@ class ZetroMainWindow(QMainWindow):
         settings: Settings,
         brain: ZetroBrain,
         theme: ThemeConfig | None = None,
+        voice_settings: VoiceSettings | None = None,
+        stt: LocalSTT | None = None,
+        tts: LocalTTS | None = None,
+        recorder: AudioRecorder | None = None,
         auto_discover: bool = True,
         poll_interval_ms: int = 20000,
         parent: QWidget | None = None,
@@ -78,6 +86,17 @@ class ZetroMainWindow(QMainWindow):
         self._settings = settings
         self._brain = brain
         self._theme = theme if theme is not None else ThemeConfig()
+        self._voice = voice_settings if voice_settings is not None else VoiceSettings()
+        self._stt = stt if stt is not None else LocalSTT(model_size=self._voice.stt_model)
+        self._tts = tts if tts is not None else LocalTTS()
+        self._recorder = (
+            recorder
+            if recorder is not None
+            else AudioRecorder(level_callback=self._on_audio_level)
+        )
+        self._muted = False
+        self._last_spoken_response_id: int | None = None
+
         self._start_time = time.monotonic()
         self._logger = logging.getLogger("zetro.gui")
         self._snapshot: DiscoverySnapshot | None = None
@@ -87,6 +106,10 @@ class ZetroMainWindow(QMainWindow):
         self._worker: ChatWorker | None = None
         self._discovery_thread: QThread | None = None
         self._discovery_worker: DiscoveryWorker | None = None
+        self._stt_thread: QThread | None = None
+        self._stt_worker: TranscriptionWorker | None = None
+        self._tts_thread: QThread | None = None
+        self._tts_worker: TTSWorker | None = None
 
         self.setWindowTitle("ZETRO — ROBOTIC INTELLIGENCE TERMINAL [ZTRO-01]")
         self.resize(1120, 740)
@@ -107,6 +130,10 @@ class ZetroMainWindow(QMainWindow):
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(max(5000, poll_interval_ms))
         self._poll_timer.timeout.connect(lambda: self.start_discovery(mode="ollama"))
+
+        self._continuous_timer = QTimer(self)
+        self._continuous_timer.setInterval(3500)
+        self._continuous_timer.timeout.connect(self._on_continuous_cycle)
 
         if auto_discover:
             self._poll_timer.start()
@@ -195,10 +222,14 @@ class ZetroMainWindow(QMainWindow):
         self.terminal_screen = TerminalScreen(self._theme)
         self.memory_screen = MemoryScreen(self._brain.memory_manager)
         self.modules_screen = ModulesScreen()
-        self.settings_screen = SettingsScreen(self._settings, self._theme)
+        self.settings_screen = SettingsScreen(self._settings, self._theme, self._voice)
 
         self.terminal_screen.send_requested.connect(self._on_send_message)
         self.terminal_screen.clear_requested.connect(self._on_clear_terminal)
+        self.terminal_screen.ptt_clicked.connect(self._on_ptt_clicked)
+        self.terminal_screen.continuous_toggled.connect(self._on_continuous_toggled)
+        self.terminal_screen.stop_speaking_clicked.connect(self._on_stop_speaking)
+        self.terminal_screen.mute_toggled.connect(self._on_mute_toggled)
         self.memory_screen.status_message.connect(self._on_status_notice)
         self.settings_screen.settings_applied.connect(self._on_settings_applied)
 
@@ -519,8 +550,23 @@ class ZetroMainWindow(QMainWindow):
             self._set_provider_status_badge(ConnectionStatus.ERROR, message)
         self._sync_status_displays()
 
-    def _on_settings_applied(self, new_settings: Settings, new_theme: ThemeConfig) -> None:
+    def _on_settings_applied(
+        self,
+        new_settings: Settings,
+        new_theme: ThemeConfig,
+        new_voice: VoiceSettings,
+    ) -> None:
         self._apply_theme(new_theme)
+        old_stt_model = self._voice.stt_model
+        self._voice = new_voice
+        save_voice_preferences(new_voice)
+        if new_voice.stt_model != old_stt_model:
+            self._stt = LocalSTT(model_size=new_voice.stt_model)
+        if not new_voice.tts_enabled:
+            self._on_stop_speaking()
+        if not new_voice.voice_enabled and self._voice.continuous_listening_enabled:
+            self._stop_continuous_listening()
+
         try:
             new_router = AIRouter(new_settings)
             self._settings = new_settings
@@ -585,6 +631,221 @@ class ZetroMainWindow(QMainWindow):
         self.footer_center.setText(
             f"STATUS: READY ({response.provider.upper()}{reason_suffix})"
         )
+        self._speak_response(response)
+
+    def _on_audio_level(self, level: float) -> None:
+        """Update waveform bar safely from audio callback."""
+        self.terminal_screen.waveform.set_level(level)
+
+    def _on_ptt_clicked(self) -> None:
+        """Toggle Push-to-Talk microphone recording."""
+        if not self._voice.voice_enabled:
+            self.terminal_screen.append_system_message(
+                "Voice input is disabled in Settings.", is_error=True
+            )
+            return
+
+        if self._stt_thread is not None or self._thread is not None:
+            return
+
+        if not self._recorder.is_recording:
+            try:
+                self._recorder.start(self._voice.microphone_device)
+            except AudioError as exc:
+                self.terminal_screen.append_system_message(str(exc), is_error=True)
+                self.terminal_screen.voice_status_label.setText("VOICE: MIC UNAVAILABLE")
+                return
+
+            self.terminal_screen.mic_button.setText("[ STOP REC ]")
+            self.terminal_screen.voice_status_label.setText("VOICE: RECORDING...")
+            self.terminal_screen.waveform.set_active(True, 0.5)
+        else:
+            audio = self._recorder.stop()
+            self.terminal_screen.mic_button.setText("[ MIC ]")
+            self.terminal_screen.waveform.set_active(False)
+            self._start_transcription(audio)
+
+    def _start_transcription(self, audio: object) -> None:
+        if self._stt_thread is not None:
+            return
+        self.terminal_screen.voice_status_label.setText("VOICE: TRANSCRIBING...")
+        self.terminal_screen.mic_button.setEnabled(False)
+
+        thread = QThread(self)
+        worker = TranscriptionWorker(
+            self._stt,
+            audio,  # type: ignore[arg-type]
+            language=self._voice.stt_language,
+        )
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._on_transcription_finished)
+        worker.error.connect(self._on_transcription_error)
+        worker.finished.connect(thread.quit)
+        worker.error.connect(thread.quit)
+        thread.finished.connect(self._cleanup_stt_worker)
+
+        self._stt_thread = thread
+        self._stt_worker = worker
+        thread.start()
+
+    def _on_transcription_finished(self, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            self.terminal_screen.voice_status_label.setText(
+                "LISTENING ACTIVE"
+                if self._voice.continuous_listening_enabled
+                else "VOICE: NO SPEECH DETECTED"
+            )
+            return
+
+        # Display recognized text in chat input and route through normal pipeline
+        self.terminal_screen.input_field.setText(cleaned)
+        self.terminal_screen.voice_status_label.setText("VOICE: TRANSCRIBED")
+        self.terminal_screen.input_field.clear()
+        self._on_send_message(cleaned)
+
+    def _on_transcription_error(self, error_msg: str) -> None:
+        self.terminal_screen.append_system_message(error_msg, is_error=True)
+        self.terminal_screen.voice_status_label.setText("VOICE: STT ERROR")
+
+    def _cleanup_stt_worker(self) -> None:
+        if self._stt_worker is not None:
+            self._stt_worker.deleteLater()
+            self._stt_worker = None
+        if self._stt_thread is not None:
+            self._stt_thread.deleteLater()
+            self._stt_thread = None
+        self.terminal_screen.mic_button.setEnabled(True)
+
+    def _on_continuous_toggled(self) -> None:
+        """Explicit user toggle for Continuous Listening mode (off by default)."""
+        if not self._voice.voice_enabled:
+            self.terminal_screen.append_system_message(
+                "Voice input is disabled in Settings.", is_error=True
+            )
+            return
+
+        if not self._voice.continuous_listening_enabled:
+            self._voice.continuous_listening_enabled = True
+            self.terminal_screen.listen_button.setText("[ STOP LISTENING ]")
+            self.terminal_screen.voice_status_label.setText("LISTENING ACTIVE")
+            self._continuous_timer.start()
+            self._on_continuous_cycle()
+        else:
+            self._stop_continuous_listening()
+
+    def _stop_continuous_listening(self) -> None:
+        self._voice.continuous_listening_enabled = False
+        self._continuous_timer.stop()
+        if self._recorder.is_recording:
+            self._recorder.stop()
+        self.terminal_screen.listen_button.setText("[ LISTEN: OFF ]")
+        self.terminal_screen.waveform.set_active(False)
+        self.terminal_screen.voice_status_label.setText("VOICE: STANDBY")
+
+    def _on_continuous_cycle(self) -> None:
+        """Capture short segments while continuous listening is explicitly enabled."""
+        if not self._voice.continuous_listening_enabled:
+            return
+        # Never capture while AI is replying or ZETRO is speaking its own response
+        if (
+            self._thread is not None
+            or self._stt_thread is not None
+            or self._tts_thread is not None
+            or self._tts.is_speaking
+        ):
+            if self._recorder.is_recording:
+                self._recorder.stop()
+                self.terminal_screen.waveform.set_active(False)
+            return
+
+        if self._recorder.is_recording:
+            audio = self._recorder.stop()
+            self.terminal_screen.waveform.set_active(False)
+            self._start_transcription(audio)
+        else:
+            try:
+                self._recorder.start(self._voice.microphone_device)
+                self.terminal_screen.waveform.set_active(True, 0.35)
+                self.terminal_screen.voice_status_label.setText("LISTENING ACTIVE")
+            except AudioError as exc:
+                self._stop_continuous_listening()
+                self.terminal_screen.append_system_message(str(exc), is_error=True)
+
+    def _speak_response(self, response: ProviderResponse) -> None:
+        """Speak the final AI response locally if TTS is enabled and unmuted."""
+        if not self._voice.tts_enabled or self._muted:
+            return
+        resp_id = id(response)
+        if self._last_spoken_response_id == resp_id:
+            return
+        self._last_spoken_response_id = resp_id
+
+        if self._tts_thread is not None:
+            self._tts.stop()
+            return
+
+        self.terminal_screen.stop_voice_button.setEnabled(True)
+        self.terminal_screen.waveform.set_active(True, 0.6)
+        self.terminal_screen.voice_status_label.setText("VOICE: SPEAKING...")
+
+        thread = QThread(self)
+        worker = TTSWorker(
+            self._tts,
+            response.content,
+            voice_name=self._voice.tts_voice,
+            speed=self._voice.speech_speed,
+            volume=self._voice.speech_volume,
+        )
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._on_tts_finished)
+        worker.error.connect(self._on_tts_error)
+        worker.finished.connect(thread.quit)
+        worker.error.connect(thread.quit)
+        thread.finished.connect(self._cleanup_tts_worker)
+
+        self._tts_thread = thread
+        self._tts_worker = worker
+        thread.start()
+
+    def _on_tts_finished(self, _spoken: bool) -> None:
+        self.terminal_screen.waveform.set_active(False)
+        self.terminal_screen.voice_status_label.setText(
+            "LISTENING ACTIVE" if self._voice.continuous_listening_enabled else "VOICE: STANDBY"
+        )
+
+    def _on_tts_error(self, error_msg: str) -> None:
+        self.terminal_screen.waveform.set_active(False)
+        self.terminal_screen.append_system_message(error_msg, is_error=True)
+
+    def _cleanup_tts_worker(self) -> None:
+        if self._tts_worker is not None:
+            self._tts_worker.deleteLater()
+            self._tts_worker = None
+        if self._tts_thread is not None:
+            self._tts_thread.deleteLater()
+            self._tts_thread = None
+        self.terminal_screen.stop_voice_button.setEnabled(False)
+
+    def _on_stop_speaking(self) -> None:
+        """Immediately halt active TTS playback."""
+        self._tts.stop()
+        self.terminal_screen.waveform.set_active(False)
+        self.terminal_screen.stop_voice_button.setEnabled(False)
+        self.terminal_screen.voice_status_label.setText(
+            "LISTENING ACTIVE" if self._voice.continuous_listening_enabled else "VOICE: STANDBY"
+        )
+
+    def _on_mute_toggled(self) -> None:
+        """Toggle mute state for spoken responses."""
+        self._muted = not self._muted
+        self.terminal_screen.mute_button.setText(
+            "[ MUTE: ON ]" if self._muted else "[ MUTE: OFF ]"
+        )
+        if self._muted:
+            self._on_stop_speaking()
 
     def _on_worker_error(self, error_msg: str) -> None:
         self._play_beep(330, 60)
@@ -603,14 +864,24 @@ class ZetroMainWindow(QMainWindow):
         self._populate_provider_and_model_controls()
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Ensure background worker threads and timers stop cleanly on close."""
+        """Ensure background worker threads, audio streams, and timers stop cleanly."""
         self._clock_timer.stop()
         self._poll_timer.stop()
+        self._continuous_timer.stop()
+        if self._recorder.is_recording:
+            self._recorder.stop()
+        self._tts.stop()
         self.terminal_screen._cursor_timer.stop()
         self.terminal_screen._spinner_timer.stop()
         self.terminal_screen._typing_timer.stop()
+        self.terminal_screen.waveform._anim_timer.stop()
         self.crt_overlay._flicker_timer.stop()
-        for thread in (self._thread, self._discovery_thread):
+        for thread in (
+            self._thread,
+            self._discovery_thread,
+            self._stt_thread,
+            self._tts_thread,
+        ):
             if thread is not None and thread.isRunning():
                 thread.quit()
                 thread.wait(3000)

@@ -20,7 +20,8 @@ This repository currently includes **Phase 1 (Foundation)** and **Phase 2 (Dual 
 - `tests/` — Unit tests (`test_setup.py`, `test_providers.py`, `test_router_brain.py`, `test_memory.py`, `test_gui.py`).
 - `logs/` — Application log files (`zetro.log`, ignored by Git).
 - `docs/` — Project documentation (`architecture.md`).
-- `requirements.txt` — Python dependencies (`python-dotenv`, `pytest`, `openai`, `google-genai`, `PySide6`).
+- `requirements.txt` — Python dependencies (`python-dotenv`, `pytest`, `openai`, `google-genai`, `PySide6`, `faster-whisper`, `sounddevice`, `numpy`, `pyttsx3`).
+- `voice/` — Local Voice Assistant (`audio.py`, `stt.py`, `tts.py`, `config.py`).
 - `.env.example` — Template for environment variables and API keys.
 - `.gitignore` — Excludes `.env`, virtual environments, caches, and logs from Git.
 
@@ -106,6 +107,12 @@ Launch the ZETRO RobCo/Pip-Boy desktop GUI (`[ STATUS ]`, `[ TERMINAL ]`, `[ MEM
 ```powershell
 python main.py --gui
 ```
+
+### Voice Assistant Mode (Local STT & TTS)
+
+- **Push-to-Talk:** Click `[ MIC ]` on the Terminal screen to record, and click `[ STOP REC ]` to transcribe locally with Faster-Whisper (`base.en` by default) and send to ZETRO.
+- **Continuous Listening:** Disabled by default for privacy. Click `[ LISTEN: OFF ]` to enable and `[ STOP LISTENING ]` to stop.
+- **Voice Output:** Uses local Windows SAPI5 TTS (`pyttsx3`) with a female English voice (`Microsoft Zira Desktop`) by default. Use `[ STOP VOICE ]` or `[ MUTE: OFF ]` anytime, and customize voice, speed, volume, microphone, and Whisper model in `[ SETTINGS ]`.
 
 ### Start Terminal Chat
 

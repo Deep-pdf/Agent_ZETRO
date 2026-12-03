@@ -9,6 +9,12 @@ google-genai>=1.0.0
 # Phase 3: Native desktop GUI
 PySide6>=6.7.0
 
+# Phase 4: Local Voice Assistant (STT & TTS)
+faster-whisper>=1.0.0
+sounddevice>=0.4.6
+numpy>=1.26.0
+pyttsx3>=2.90
+
 # Planned future phase dependencies (uncomment as each module is implemented):
 # pyautogui>=0.9.54      # Desktop automation
 # playwright>=1.45.0     # Browser automation

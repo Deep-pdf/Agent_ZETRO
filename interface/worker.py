@@ -1,7 +1,8 @@
-"""Background workers for non-blocking AI requests and discovery in ZETRO GUI."""
+"""Background workers for AI requests, discovery, STT, and TTS in ZETRO GUI."""
 
 from __future__ import annotations
 
+import numpy as np
 from PySide6.QtCore import QObject, Signal, Slot
 
 from config.settings import Settings
@@ -14,6 +15,8 @@ from core.discovery import (
     verify_openai,
 )
 from providers.base_provider import ProviderError
+from voice.stt import LocalSTT, STTError
+from voice.tts import LocalTTS, TTSError
 
 
 class ChatWorker(QObject):
@@ -52,7 +55,7 @@ class DiscoveryWorker(QObject):
     ) -> None:
         super().__init__()
         self._settings = settings
-        self._mode = mode  # 'all', 'ollama', 'gemini', or 'openai'
+        self._mode = mode
         self._previous = previous_snapshot
 
     @Slot()
@@ -92,3 +95,65 @@ class DiscoveryWorker(QObject):
                 ollama_models=ollama_models,
             )
         )
+
+
+class TranscriptionWorker(QObject):
+    """Runs local Faster-Whisper transcription on a worker thread."""
+
+    finished = Signal(str)
+    error = Signal(str)
+
+    def __init__(self, stt: LocalSTT, audio: np.ndarray, language: str = "en") -> None:
+        super().__init__()
+        self._stt = stt
+        self._audio = audio
+        self._language = language
+
+    @Slot()
+    def run(self) -> None:
+        """Transcribe captured audio and emit text or error."""
+        try:
+            text = self._stt.transcribe(self._audio, language=self._language)
+            self.finished.emit(text)
+        except STTError as exc:
+            self.error.emit(str(exc))
+        except Exception as exc:
+            self.error.emit(f"Transcription error: {type(exc).__name__}")
+
+
+class TTSWorker(QObject):
+    """Runs local TTS playback on a worker thread."""
+
+    finished = Signal(bool)
+    error = Signal(str)
+
+    def __init__(
+        self,
+        tts: LocalTTS,
+        text: str,
+        voice_name: str,
+        speed: float,
+        volume: float,
+    ) -> None:
+        super().__init__()
+        self._tts = tts
+        self._text = text
+        self._voice_name = voice_name
+        self._speed = speed
+        self._volume = volume
+
+    @Slot()
+    def run(self) -> None:
+        """Speak text locally and emit completion status."""
+        try:
+            spoken = self._tts.speak(
+                self._text,
+                voice_name=self._voice_name,
+                speed=self._speed,
+                volume=self._volume,
+            )
+            self.finished.emit(spoken)
+        except TTSError as exc:
+            self.error.emit(str(exc))
+        except Exception as exc:
+            self.error.emit(f"Speech output error: {type(exc).__name__}")

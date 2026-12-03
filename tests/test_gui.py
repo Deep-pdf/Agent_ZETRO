@@ -183,7 +183,10 @@ def test_settings_screen_hides_api_keys_and_toggles_crt(
     settings_screen.openai_model_input.setText("gpt-4.1-mini")
     settings_screen.crt_checkbox.setChecked(False)
     settings_screen.theme_combo.setCurrentText("amber_crt")
-    with patch("interface.main_window.save_user_preferences"):
+    with (
+        patch("interface.main_window.save_user_preferences"),
+        patch("interface.main_window.save_voice_preferences"),
+    ):
         settings_screen._on_apply()
 
     assert window._brain.active_provider_name == "openai"

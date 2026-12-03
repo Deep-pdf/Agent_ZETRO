@@ -8,7 +8,7 @@ import sys
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from config.logging_config import setup_logging
-from config.preferences import load_user_preferences
+from config.preferences import load_user_preferences, load_voice_preferences
 from config.settings import Settings, get_settings
 from core.brain import ZetroBrain
 from core.health import run_health_check
@@ -58,7 +58,13 @@ def launch_gui(settings: Settings | None = None) -> int:
         QMessageBox.critical(None, "ZETRO CONFIGURATION FAULT", str(exc))
         return 1
 
-    window = ZetroMainWindow(settings=active_settings, brain=brain, theme=theme)
+    voice_settings = load_voice_preferences()
+    window = ZetroMainWindow(
+        settings=active_settings,
+        brain=brain,
+        theme=theme,
+        voice_settings=voice_settings,
+    )
     window.show()
     logger.info(
         "Started ZETRO GUI (provider=%s, model=%s)",
