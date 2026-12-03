@@ -28,9 +28,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--provider",
-        choices=("gemini", "openai", "ollama", "cloud", "local"),
+        choices=("auto", "gemini", "openai", "ollama", "cloud", "local"),
         default=None,
-        help="Override ZETRO_PROVIDER for this session ('gemini', 'openai', or 'ollama').",
+        help="Override ZETRO_PROVIDER for this session ('auto', 'gemini', 'openai', or 'ollama').",
     )
     parser.add_argument(
         "--gui",
@@ -44,6 +44,7 @@ def _print_help() -> None:
     """Print available interactive terminal commands."""
     print(
         "\nAvailable commands:\n"
+        "  /provider auto     Enable automatic task-based routing (Ollama / Gemini)\n"
         "  /provider gemini   Switch to Google Gemini cloud model\n"
         "  /provider openai   Switch to OpenAI cloud model\n"
         "  /provider ollama   Switch to Ollama local model\n"
@@ -197,7 +198,7 @@ def run_terminal_chat(brain: ZetroBrain) -> int:
                 print(
                     f"Active provider: {brain.active_provider_name} "
                     f"(model: {brain.active_model_name}). "
-                    "Usage: /provider gemini | /provider openai | /provider ollama\n"
+                    "Usage: /provider auto | /provider gemini | /provider openai | /provider ollama\n"
                 )
                 continue
             try:
@@ -209,6 +210,8 @@ def run_terminal_chat(brain: ZetroBrain) -> int:
 
         try:
             response = brain.ask(user_input)
+            if response.routing_reason and brain.active_provider_name == "auto":
+                print(f"\n[Route] {response.routing_reason}")
             print(f"\nZETRO ({response.provider}:{response.model}) > {response.content}\n")
         except ProviderError as exc:
             print(f"\n[Provider Error] {exc}\n")

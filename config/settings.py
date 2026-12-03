@@ -16,7 +16,7 @@ VALID_LOG_LEVELS: frozenset[str] = frozenset(
     {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 )
 VALID_PROVIDERS: frozenset[str] = frozenset(
-    {"gemini", "openai", "ollama", "cloud", "local"}
+    {"auto", "gemini", "openai", "ollama", "cloud", "local"}
 )
 
 

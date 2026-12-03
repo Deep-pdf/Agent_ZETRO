@@ -151,7 +151,7 @@ def run_health_check(settings: Settings | None = None) -> HealthReport:
         HealthCheckItem(
             name="Active Provider",
             passed=active_settings.provider.lower()
-            in {"gemini", "openai", "ollama", "cloud", "local"},
+            in {"auto", "gemini", "openai", "ollama", "cloud", "local"},
             message=f"Selected mode: {active_settings.provider}",
         )
     )

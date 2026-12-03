@@ -7,6 +7,7 @@ gracefully.
 
 from __future__ import annotations
 
+from dataclasses import replace
 import logging
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,7 @@ from core.router import AIRouter
 from providers.base_provider import ChatMessage, ProviderError, ProviderResponse
 
 if TYPE_CHECKING:
+    from core.discovery import DiscoverySnapshot
     from memory.manager import MemoryManager
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -73,6 +75,10 @@ class ZetroBrain:
             self.active_provider_name,
             self.active_model_name,
         )
+
+    def update_availability(self, snapshot: DiscoverySnapshot) -> None:
+        """Forward provider availability updates to AIRouter."""
+        self._router.update_availability(snapshot)
 
     def clear_history(self) -> None:
         """Reset in-memory session conversation history while keeping the system prompt."""
@@ -139,21 +145,57 @@ class ZetroBrain:
             raise ProviderError("Message cannot be empty.")
 
         self._history.append(ChatMessage(role="user", content=cleaned))
-        provider = self._router.get_provider()
         messages_for_provider = self._build_provider_messages(cleaned)
+        decision = self._router.resolve_for_query(cleaned)
 
-        try:
-            response = provider.generate(messages_for_provider)
-        except ProviderError:
+        candidate_keys = (decision.provider_key, *decision.fallback_order)
+        last_error: ProviderError | None = None
+        response: ProviderResponse | None = None
+        used_key = decision.provider_key
+
+        for idx, key in enumerate(candidate_keys):
+            provider = self._router.get_provider(key)
+            try:
+                raw_response = provider.generate(messages_for_provider)
+                reason = (
+                    decision.reason
+                    if idx == 0
+                    else f"{decision.reason} -> Fallback to {key.upper()}"
+                )
+                response = replace(raw_response, routing_reason=reason)
+                used_key = key
+                break
+            except ProviderError as exc:
+                last_error = exc
+                self._logger.warning(
+                    "Provider '%s' failed (%s); %s",
+                    key,
+                    exc,
+                    "trying fallback" if idx + 1 < len(candidate_keys) else "no fallback left",
+                )
+            except Exception as exc:
+                last_error = ProviderError(
+                    f"Unexpected error from {provider.name} provider ({type(exc).__name__})."
+                )
+                self._logger.warning(
+                    "Provider '%s' raised %s; %s",
+                    key,
+                    type(exc).__name__,
+                    "trying fallback" if idx + 1 < len(candidate_keys) else "no fallback left",
+                )
+
+        if response is None:
             # Roll back the unanswered user turn so history stays consistent.
             self._history.pop()
-            raise
-        except Exception as exc:
-            self._history.pop()
-            raise ProviderError(
-                f"Unexpected error from {provider.name} provider ({type(exc).__name__})."
-            ) from exc
+            assert last_error is not None
+            raise last_error
 
+        self._logger.info(
+            "Handled query via %s (%s): %s",
+            used_key,
+            response.model,
+            response.routing_reason,
+        )
         self._history.append(ChatMessage(role="assistant", content=response.content))
 
         if self._memory is not None:

@@ -172,7 +172,7 @@ class ZetroMainWindow(QMainWindow):
 
         control_layout.addWidget(QLabel("AI PROVIDER:"))
         self.provider_combo = QComboBox()
-        self.provider_combo.addItems(["gemini", "openai", "ollama"])
+        self.provider_combo.addItems(["auto", "gemini", "openai", "ollama"])
         self.provider_combo.setMinimumWidth(120)
         self.provider_combo.currentTextChanged.connect(self._on_provider_combo_changed)
         control_layout.addWidget(self.provider_combo)
@@ -332,6 +332,7 @@ class ZetroMainWindow(QMainWindow):
                 ollama_models=snapshot.ollama_models,
             )
 
+        self._brain.update_availability(self._snapshot)
         self._populate_provider_and_model_controls()
         self._sync_status_displays()
         self.status_screen.refresh(self._settings, self._snapshot)
@@ -361,6 +362,36 @@ class ZetroMainWindow(QMainWindow):
         if self._snapshot is None:
             return None
         mode = self._brain.active_provider_name
+        if mode == "auto":
+            gem_ok = self._snapshot.gemini.status == ConnectionStatus.CONNECTED
+            oll_ok = self._snapshot.ollama.status == ConnectionStatus.CONNECTED
+            if gem_ok and oll_ok:
+                return ProviderStatus(
+                    "auto",
+                    ConnectionStatus.CONNECTED,
+                    "AUTO",
+                    "AUTO READY (Ollama + Gemini online)",
+                )
+            if oll_ok:
+                return ProviderStatus(
+                    "auto",
+                    ConnectionStatus.CONNECTED,
+                    "AUTO",
+                    "AUTO READY (Local Ollama active)",
+                )
+            if gem_ok:
+                return ProviderStatus(
+                    "auto",
+                    ConnectionStatus.CONNECTED,
+                    "AUTO",
+                    "AUTO READY (Cloud Gemini active)",
+                )
+            return ProviderStatus(
+                "auto",
+                ConnectionStatus.DISCONNECTED,
+                "AUTO",
+                "AUTO: No ready providers detected",
+            )
         return {
             "gemini": self._snapshot.gemini,
             "openai": self._snapshot.openai,
@@ -379,7 +410,10 @@ class ZetroMainWindow(QMainWindow):
         self.model_combo.blockSignals(True)
         self.model_combo.clear()
 
-        if mode == "ollama":
+        if mode == "auto":
+            self.model_combo.addItem("AUTO (Ollama / Gemini)")
+            self.model_combo.setEnabled(False)
+        elif mode == "ollama":
             if self._snapshot is not None:
                 models = [m.name for m in self._snapshot.ollama_models]
             else:
@@ -463,6 +497,8 @@ class ZetroMainWindow(QMainWindow):
         if self._thread is not None or not model_name.strip():
             return
         mode = self._brain.active_provider_name
+        if mode == "auto":
+            return
         cleaned = model_name.strip()
         if mode == "ollama":
             self._settings = replace(self._settings, ollama_model=cleaned)
@@ -539,12 +575,16 @@ class ZetroMainWindow(QMainWindow):
 
     def _on_worker_finished(self, response: ProviderResponse) -> None:
         self._play_beep(988, 30)
+        self.terminal_screen.set_routing_reason(response.routing_reason)
         self.terminal_screen.append_ai_message(
             response.provider,
             response.model,
             response.content,
         )
-        self.footer_center.setText(f"STATUS: READY ({response.provider.upper()})")
+        reason_suffix = f" | {response.routing_reason}" if response.routing_reason else ""
+        self.footer_center.setText(
+            f"STATUS: READY ({response.provider.upper()}{reason_suffix})"
+        )
 
     def _on_worker_error(self, error_msg: str) -> None:
         self._play_beep(330, 60)

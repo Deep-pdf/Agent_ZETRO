@@ -26,6 +26,7 @@ class ProviderResponse:
     content: str
     model: str
     provider: str
+    routing_reason: str = ""
 
 
 class ProviderError(Exception):

@@ -107,6 +107,10 @@ class TerminalScreen(QWidget):
         self.loading_label.setVisible(False)
         term_layout.addWidget(self.loading_label)
 
+        self.route_label = QLabel("ROUTE: STANDBY")
+        self.route_label.setObjectName("HeaderSubtitle")
+        term_layout.addWidget(self.route_label)
+
         root.addWidget(term_frame, stretch=1)
 
         # Command prompt bar
@@ -178,6 +182,10 @@ class TerminalScreen(QWidget):
             f'<div style="color:{p.highlight}; font-weight:bold;">'
             f'USER@ZETRO:~$ {escaped}</div>'
         )
+
+    def set_routing_reason(self, reason: str) -> None:
+        """Display the latest routing decision reason in the terminal status strip."""
+        self.route_label.setText(f"ROUTE: {reason}" if reason else "ROUTE: STANDBY")
 
     def append_ai_message(self, provider: str, model: str, text: str) -> None:
         """Display an AI response, optionally with retro typing animation."""
@@ -690,7 +698,7 @@ class SettingsScreen(QWidget):
         form.setSpacing(10)
 
         self.provider_combo = QComboBox()
-        self.provider_combo.addItems(["gemini", "openai", "ollama"])
+        self.provider_combo.addItems(["auto", "gemini", "openai", "ollama"])
         alias_map = {"cloud": "openai", "local": "ollama"}
         mode = alias_map.get(self._settings.provider.lower(), self._settings.provider.lower())
         idx = self.provider_combo.findText(mode)
