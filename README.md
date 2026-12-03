@@ -14,7 +14,7 @@ This repository currently includes **Phase 1 (Foundation)** and **Phase 2 (Dual 
   - `openai_provider.py` — Cloud AI using the official OpenAI Python SDK and Responses API.
   - `ollama_provider.py` — Local AI using Ollama's local HTTP API (`/api/chat`) via Python's standard library.
 - `tools/` — Future desktop (PyAutoGUI), browser (Playwright), file, and coding tools.
-- `memory/` — Future SQLite persistent memory.
+- `memory/` — Local SQLite persistent memory (`sqlite_store.py`, `manager.py`, and `zetro_memory.sqlite3`).
 - `security/` — Future permission checks, path restrictions, and confirmation prompts.
 - `interface/` — Future PySide6 desktop GUI and voice interface.
 - `tests/` — Unit tests (`test_setup.py`, `test_providers.py`, `test_router_brain.py`).
@@ -112,9 +112,24 @@ python main.py --provider ollama
 - `/provider gemini` — Switch to the Google Gemini cloud provider
 - `/provider openai` — Switch to the OpenAI cloud provider
 - `/provider ollama` — Switch to the Ollama local provider
-- `/clear` — Clear the current session's conversation history
+- `/memory` — Show saved user memories
+- `/remember <text>` — Save an explicit fact or preference to memory
+- `/forget <id>` — Delete a saved memory (prompts for confirmation)
+- `/history [n]` — Show recent persisted conversation history
+- `/clearhistory` — Clear persisted conversation history (keeps saved memories)
+- `/clear` — Clear the current session's conversation buffer
 - `/help` — Show available commands
 - `exit` or `quit` — Exit ZETRO
+
+### Persistent Memory Database
+
+ZETRO stores conversation history and explicit user memories locally using SQLite at:
+
+```text
+memory/zetro_memory.sqlite3
+```
+
+You can override this path in `.env` with `ZETRO_DB_PATH`. Database files (`*.sqlite3`) are excluded from Git by `.gitignore`.
 
 ---
 

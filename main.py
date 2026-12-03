@@ -11,6 +11,7 @@ from config.settings import get_settings
 from core.brain import ZetroBrain
 from core.health import run_health_check
 from core.router import AIRouter
+from memory.manager import MemoryManager
 from providers.base_provider import ProviderError
 
 
@@ -41,10 +42,113 @@ def _print_help() -> None:
         "  /provider gemini   Switch to Google Gemini cloud model\n"
         "  /provider openai   Switch to OpenAI cloud model\n"
         "  /provider ollama   Switch to Ollama local model\n"
-        "  /clear             Clear current session conversation history\n"
+        "  /memory            Show saved user memories\n"
+        "  /remember <text>   Save a fact or preference to memory\n"
+        "  /forget <id>       Delete a saved memory (asks for confirmation)\n"
+        "  /history [n]       Show recent conversation history\n"
+        "  /clearhistory      Clear persisted conversation history (keeps memories)\n"
+        "  /clear             Clear current session conversation buffer\n"
         "  /help              Show this help message\n"
         "  exit | quit        Exit ZETRO\n"
     )
+
+
+def _confirm_action(prompt_text: str) -> bool:
+    """Prompt the user for explicit y/N confirmation."""
+    try:
+        answer = input(prompt_text).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return answer in {"y", "yes"}
+
+
+def _handle_memory_command(user_input: str, brain: ZetroBrain) -> bool:
+    """Handle memory and history slash commands. Returns True if handled."""
+    lowered = user_input.lower()
+    memory = brain.memory_manager
+
+    if lowered == "/memory":
+        if memory is None:
+            print("Persistent memory is not enabled.\n")
+            return True
+        memories = memory.list_memories(limit=50)
+        if not memories:
+            print("No saved memories yet. Use '/remember <fact>' to save one.\n")
+            return True
+        print("\nSaved Memories:")
+        for mem in memories:
+            print(f"  [{mem.id}] ({mem.category}) {mem.content} [updated: {mem.updated_at}]")
+        print()
+        return True
+
+    if lowered == "/remember" or lowered.startswith("/remember "):
+        if memory is None:
+            print("Persistent memory is not enabled.\n")
+            return True
+        parts = user_input.split(maxsplit=1)
+        if len(parts) < 2 or not parts[1].strip():
+            print("Usage: /remember <fact or preference>\n")
+            return True
+        try:
+            record, created = memory.save_memory(parts[1])
+            status = "Saved memory" if created else "Memory already exists (refreshed timestamp)"
+            print(f"{status} [#{record.id}]: {record.content}\n")
+        except ValueError as exc:
+            print(f"[Memory Refused] {exc}\n")
+        return True
+
+    if lowered == "/forget" or lowered.startswith("/forget "):
+        if memory is None:
+            print("Persistent memory is not enabled.\n")
+            return True
+        parts = user_input.split(maxsplit=1)
+        if len(parts) < 2 or not parts[1].strip().isdigit():
+            print("Usage: /forget <memory_id>  (use /memory to see IDs)\n")
+            return True
+        mem_id = int(parts[1].strip())
+        target = memory.get_memory(mem_id)
+        if target is None:
+            print(f"Memory #{mem_id} not found.\n")
+            return True
+        print(f"Memory #{target.id}: {target.content}")
+        if _confirm_action(f"Delete memory #{target.id}? [y/N]: "):
+            memory.delete_memory(target.id)
+            print(f"Deleted memory #{target.id}.\n")
+        else:
+            print("Deletion cancelled.\n")
+        return True
+
+    if lowered == "/history" or lowered.startswith("/history "):
+        if memory is None:
+            print("Persistent memory is not enabled.\n")
+            return True
+        parts = user_input.split(maxsplit=1)
+        limit = 20
+        if len(parts) == 2 and parts[1].strip().isdigit():
+            limit = max(1, min(int(parts[1].strip()), 100))
+        turns = memory.get_recent_history(limit=limit)
+        if not turns:
+            print("No saved conversation history yet.\n")
+            return True
+        print(f"\nRecent Conversation History (last {len(turns)}):")
+        for turn in turns:
+            label = "You" if turn.role == "user" else "ZETRO"
+            print(f"  [{turn.created_at}] {label}: {turn.content}")
+        print()
+        return True
+
+    if lowered == "/clearhistory":
+        if _confirm_action(
+            "Clear all persisted conversation history (saved memories will be kept)? [y/N]: "
+        ):
+            removed = brain.clear_persisted_history()
+            print(f"Cleared conversation history ({removed} record(s) removed).\n")
+        else:
+            print("Clear history cancelled.\n")
+        return True
+
+    return False
 
 
 def run_terminal_chat(brain: ZetroBrain) -> int:
@@ -76,7 +180,10 @@ def run_terminal_chat(brain: ZetroBrain) -> int:
 
         if lowered == "/clear":
             brain.clear_history()
-            print("Conversation history cleared.\n")
+            print("Session conversation buffer cleared.\n")
+            continue
+
+        if _handle_memory_command(user_input, brain):
             continue
 
         if lowered.startswith("/provider"):
@@ -103,7 +210,7 @@ def run_terminal_chat(brain: ZetroBrain) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Initialize ZETRO configuration, logging, and run the requested mode."""
+    """Initialize ZETRO configuration, logging, memory, and run the requested mode."""
     args = parse_args(argv)
     settings = get_settings()
     if args.provider is not None:
@@ -122,9 +229,18 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("Health check failed. Resolve the errors above before starting chat.")
         return 1
 
+    memory_manager: MemoryManager | None = None
+    try:
+        memory_manager = MemoryManager(db_path=settings.db_path)
+    except Exception as exc:
+        logger.warning(
+            "Could not initialize persistent memory (%s); continuing without memory.",
+            type(exc).__name__,
+        )
+
     try:
         router = AIRouter(settings)
-        brain = ZetroBrain(router)
+        brain = ZetroBrain(router, memory_manager=memory_manager)
     except ProviderError as exc:
         logger.error("Failed to initialize AI router: %s", exc)
         print(f"[Configuration Error] {exc}")
