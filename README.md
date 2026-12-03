@@ -16,7 +16,7 @@ This repository currently includes **Phase 1 (Foundation)** and **Phase 2 (Dual 
 - `tools/` — Future desktop (PyAutoGUI), browser (Playwright), file, and coding tools.
 - `memory/` — Local SQLite persistent memory (`sqlite_store.py`, `manager.py`, and `zetro_memory.sqlite3`).
 - `security/` — Future permission checks, path restrictions, and confirmation prompts.
-- `interface/` — PySide6 native desktop GUI (`app.py`, `main_window.py`, `widgets.py`, `settings_dialog.py`, `worker.py`, `theme.py`).
+- `interface/` — Fallout-inspired Pip-Boy & RobCo PySide6 desktop GUI (`app.py`, `main_window.py`, `screens.py`, `crt_effects.py`, `worker.py`, `theme.py`).
 - `tests/` — Unit tests (`test_setup.py`, `test_providers.py`, `test_router_brain.py`, `test_memory.py`, `test_gui.py`).
 - `logs/` — Application log files (`zetro.log`, ignored by Git).
 - `docs/` — Project documentation (`architecture.md`).
@@ -101,7 +101,7 @@ If you haven't installed `PySide6` yet, install it with:
 pip install -r requirements.txt
 ```
 
-Launch the ZETRO desktop window:
+Launch the ZETRO RobCo/Pip-Boy desktop GUI (`[ STATUS ]`, `[ TERMINAL ]`, `[ MEMORY ]`, `[ MODULES ]`, `[ SETTINGS ]`):
 
 ```powershell
 python main.py --gui

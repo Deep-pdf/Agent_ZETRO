@@ -1,18 +1,21 @@
-"""Main desktop window for ZETRO built with PySide6."""
+"""Fallout-inspired Pip-Boy & RobCo main chassis window for ZETRO."""
 
 from __future__ import annotations
 
+from datetime import datetime
 import logging
+import time
 
-from PySide6.QtCore import Qt, QThread
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtCore import QThread, QTimer
+from PySide6.QtGui import QCloseEvent, QResizeEvent
 from PySide6.QtWidgets import (
-    QComboBox,
+    QApplication,
     QFrame,
+    QHBoxLayout,
     QLabel,
     QMainWindow,
     QPushButton,
-    QSplitter,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -20,163 +23,258 @@ from PySide6.QtWidgets import (
 from config.settings import Settings
 from core.brain import ZetroBrain
 from core.router import AIRouter
-from interface.settings_dialog import SettingsDialog
-from interface.widgets import ChatPanel, MemoryPanel
+from interface.crt_effects import CRTOverlay
+from interface.screens import (
+    MemoryScreen,
+    ModulesScreen,
+    SettingsScreen,
+    StatusScreen,
+    TerminalScreen,
+)
+from interface.theme import ThemeConfig, build_stylesheet
 from interface.worker import ChatWorker
 from providers.base_provider import ProviderError, ProviderResponse
 
 
 class ZetroMainWindow(QMainWindow):
-    """Primary desktop window with sidebar controls and non-blocking chat."""
+    """RobCo / Pip-Boy terminal chassis window for ZETRO."""
+
+    TAB_NAMES: tuple[str, ...] = (
+        "STATUS",
+        "TERMINAL",
+        "MEMORY",
+        "MODULES",
+        "SETTINGS",
+    )
 
     def __init__(
         self,
         settings: Settings,
         brain: ZetroBrain,
+        theme: ThemeConfig | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._settings = settings
         self._brain = brain
+        self._theme = theme if theme is not None else ThemeConfig()
+        self._start_time = time.monotonic()
         self._logger = logging.getLogger("zetro.gui")
         self._thread: QThread | None = None
         self._worker: ChatWorker | None = None
 
-        self.setWindowTitle("ZETRO")
-        self.resize(1080, 720)
-        self.setMinimumSize(780, 520)
+        self.setWindowTitle("ZETRO — ROBOTIC INTELLIGENCE TERMINAL [ZTRO-01]")
+        self.resize(1120, 740)
+        self.setMinimumSize(840, 560)
 
         self._build_ui()
-        self._sync_provider_ui()
+        self._apply_theme(self._theme)
+        self._sync_status_displays()
+        self.switch_tab(1)  # Start on [ TERMINAL ]
+
+        self._clock_timer = QTimer(self)
+        self._clock_timer.setInterval(1000)
+        self._clock_timer.timeout.connect(self._update_clock)
+        self._clock_timer.start()
+        self._update_clock()
 
     def _build_ui(self) -> None:
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setHandleWidth(1)
+        central = QWidget()
+        self.setCentralWidget(central)
 
-        # Sidebar
-        sidebar = QFrame()
-        sidebar.setObjectName("Sidebar")
-        sidebar.setMinimumWidth(250)
-        sidebar.setMaximumWidth(360)
-        side_layout = QVBoxLayout(sidebar)
-        side_layout.setContentsMargins(14, 16, 14, 14)
-        side_layout.setSpacing(10)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(6)
 
-        brand = QLabel("ZETRO")
-        brand.setObjectName("BrandTitle")
-        side_layout.addWidget(brand)
+        # 1. Industrial Top Chassis Header
+        header_frame = QFrame()
+        header_frame.setObjectName("ChassisHeader")
+        header_layout = QHBoxLayout(header_frame)
+        header_layout.setContentsMargins(12, 8, 12, 8)
+        header_layout.setSpacing(12)
 
-        subtitle = QLabel("Personal Desktop AI Assistant")
-        subtitle.setObjectName("BrandSubtitle")
-        side_layout.addWidget(subtitle)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(1)
+        self.brand_label = QLabel("ZETRO // ROBOTIC INTELLIGENCE TERMINAL")
+        self.brand_label.setObjectName("HeaderTitle")
+        title_col.addWidget(self.brand_label)
 
-        provider_title = QLabel("AI Provider")
-        provider_title.setObjectName("SectionTitle")
-        side_layout.addWidget(provider_title)
+        self.subtitle_label = QLabel("UNIT DESIGNATION: ZTRO-01   |   ROBCO OS v3.11")
+        self.subtitle_label.setObjectName("HeaderSubtitle")
+        title_col.addWidget(self.subtitle_label)
+        header_layout.addLayout(title_col)
 
-        self.provider_combo = QComboBox()
-        self.provider_combo.addItems(["gemini", "openai", "ollama"])
-        self.provider_combo.currentTextChanged.connect(self._on_provider_changed)
-        side_layout.addWidget(self.provider_combo)
+        header_layout.addStretch()
 
-        self.model_label = QLabel("")
-        self.model_label.setWordWrap(True)
-        self.model_label.setStyleSheet("color: #aeb7c9; font-size: 9pt;")
-        side_layout.addWidget(self.model_label)
+        self.link_label = QLabel("LINK: ESTABLISHED")
+        self.link_label.setObjectName("StatusOk")
+        header_layout.addWidget(self.link_label)
 
-        self.status_badge = QLabel("Ready")
-        self.status_badge.setObjectName("StatusBadgeOk")
-        self.status_badge.setWordWrap(True)
-        side_layout.addWidget(self.status_badge)
+        self.clock_label = QLabel("00:00:00")
+        self.clock_label.setObjectName("PromptLabel")
+        header_layout.addWidget(self.clock_label)
 
-        # Memory panel
-        self.memory_panel = MemoryPanel(self._brain.memory_manager)
-        self.memory_panel.status_message.connect(self._set_status)
-        side_layout.addWidget(self.memory_panel, stretch=1)
+        root.addWidget(header_frame)
 
-        # Settings button
-        self.settings_button = QPushButton("Settings")
-        self.settings_button.clicked.connect(self._on_open_settings)
-        side_layout.addWidget(self.settings_button)
+        # 2. Mechanical Navigation Tabs
+        nav_row = QHBoxLayout()
+        nav_row.setSpacing(6)
+        self.nav_buttons: list[QPushButton] = []
+        for idx, name in enumerate(self.TAB_NAMES):
+            btn = QPushButton(f"[ {name} ]")
+            btn.setObjectName("NavTab")
+            btn.clicked.connect(lambda _checked=False, i=idx: self.switch_tab(i))
+            nav_row.addWidget(btn)
+            self.nav_buttons.append(btn)
+        nav_row.addStretch()
+        root.addLayout(nav_row)
 
-        # Main chat panel
-        self.chat_panel = ChatPanel()
-        self.chat_panel.send_requested.connect(self._on_send_message)
-        self.chat_panel.clear_requested.connect(self._on_clear_chat)
+        # 3. Stacked Screens
+        self.stack = QStackedWidget()
+        self.status_screen = StatusScreen(self._settings, self._brain, self._start_time)
+        self.terminal_screen = TerminalScreen(self._theme)
+        self.memory_screen = MemoryScreen(self._brain.memory_manager)
+        self.modules_screen = ModulesScreen()
+        self.settings_screen = SettingsScreen(self._settings, self._theme)
 
-        splitter.addWidget(sidebar)
-        splitter.addWidget(self.chat_panel)
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([290, 790])
+        self.terminal_screen.send_requested.connect(self._on_send_message)
+        self.terminal_screen.clear_requested.connect(self._on_clear_terminal)
+        self.memory_screen.status_message.connect(self._on_status_notice)
+        self.settings_screen.settings_applied.connect(self._on_settings_applied)
 
-        self.setCentralWidget(splitter)
+        self.stack.addWidget(self.status_screen)    # 0
+        self.stack.addWidget(self.terminal_screen)  # 1
+        self.stack.addWidget(self.memory_screen)    # 2
+        self.stack.addWidget(self.modules_screen)   # 3
+        self.stack.addWidget(self.settings_screen)  # 4
+        root.addWidget(self.stack, stretch=1)
 
-    def _set_status(self, message: str, is_error: bool = False) -> None:
-        """Update the sidebar connection/error status badge."""
-        self.status_badge.setText(message)
-        self.status_badge.setObjectName("StatusBadgeError" if is_error else "StatusBadgeOk")
-        self.status_badge.style().unpolish(self.status_badge)
-        self.status_badge.style().polish(self.status_badge)
+        # 4. Bottom Pip-Boy Status Footer
+        footer_frame = QFrame()
+        footer_frame.setObjectName("ChassisFooter")
+        footer_layout = QHBoxLayout(footer_frame)
+        footer_layout.setContentsMargins(12, 6, 12, 6)
 
-    def _sync_provider_ui(self) -> None:
-        """Synchronize provider dropdown, model label, and chat header."""
-        mode = self._brain.active_provider_name
-        model = self._brain.active_model_name or "(not configured)"
+        self.footer_left = QLabel("PROVIDER: ---")
+        footer_layout.addWidget(self.footer_left)
+        footer_layout.addStretch()
 
-        self.provider_combo.blockSignals(True)
-        idx = self.provider_combo.findText(mode)
-        if idx >= 0:
-            self.provider_combo.setCurrentIndex(idx)
-        self.provider_combo.blockSignals(False)
+        self.footer_center = QLabel("STATUS: READY")
+        footer_layout.addWidget(self.footer_center)
+        footer_layout.addStretch()
 
-        self.model_label.setText(f"Model: {model}")
-        self.chat_panel.header_title.setText(f"ZETRO Chat  |  {mode} : {model}")
+        self.footer_right = QLabel("ARCHIVE: 0 RECORDS")
+        footer_layout.addWidget(self.footer_right)
+        root.addWidget(footer_frame)
 
-    def _on_provider_changed(self, mode: str) -> None:
-        if self._thread is not None:
+        # 5. CRT Overlay (non-interactive)
+        self.crt_overlay = CRTOverlay(self._theme, parent=central)
+        self.crt_overlay.setGeometry(central.rect())
+        self.crt_overlay.raise_()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "crt_overlay") and self.centralWidget() is not None:
+            self.crt_overlay.setGeometry(self.centralWidget().rect())
+            self.crt_overlay.raise_()
+
+    def switch_tab(self, index: int) -> None:
+        """Switch active screen and update mechanical tab highlight."""
+        if index < 0 or index >= self.stack.count():
+            return
+        self.stack.setCurrentIndex(index)
+        for idx, btn in enumerate(self.nav_buttons):
+            btn.setProperty("active", idx == index)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+        if index == 0:
+            self.status_screen.refresh(self._settings)
+        elif index == 2:
+            self.memory_screen.refresh()
+
+        self._play_beep(880, 22)
+
+    def _update_clock(self) -> None:
+        self.clock_label.setText(datetime.now().strftime("%H:%M:%S"))
+
+    def _play_beep(self, freq: int, duration_ms: int) -> None:
+        if not self._theme.sound_effects_enabled:
             return
         try:
-            self._brain.switch_provider(mode)
-            self._sync_provider_ui()
-            self._set_status(f"Connected mode: {mode}", is_error=False)
+            import winsound
+
+            winsound.Beep(freq, duration_ms)
+        except Exception:
+            pass
+
+    def _apply_theme(self, theme: ThemeConfig) -> None:
+        self._theme = theme
+        app = QApplication.instance()
+        qss = build_stylesheet(theme)
+        if app is not None:
+            app.setStyleSheet(qss)
+        else:
+            self.setStyleSheet(qss)
+        self.terminal_screen.apply_theme(theme)
+        self.crt_overlay.apply_config(theme)
+
+    def _sync_status_displays(self) -> None:
+        provider = self._brain.active_provider_name.upper()
+        model = self._brain.active_model_name or "UNSET"
+        self.terminal_screen.set_connection_meta(provider, model, healthy=True)
+        self.footer_left.setText(f"PROVIDER: {provider} | MODEL: {model}")
+
+        mem = self._brain.memory_manager
+        mem_count = len(mem.list_memories(limit=500)) if mem is not None else 0
+        self.footer_right.setText(f"ARCHIVE: {mem_count} RECORDS")
+
+    def _on_status_notice(self, message: str, is_error: bool) -> None:
+        self.footer_center.setText(f"STATUS: {message}")
+        self.link_label.setText("LINK: FAULT" if is_error else "LINK: ESTABLISHED")
+        self.link_label.setObjectName("StatusErr" if is_error else "StatusOk")
+        self.link_label.style().unpolish(self.link_label)
+        self.link_label.style().polish(self.link_label)
+        self._sync_status_displays()
+
+    def _on_settings_applied(self, new_settings: Settings, new_theme: ThemeConfig) -> None:
+        self._apply_theme(new_theme)
+        try:
+            new_router = AIRouter(new_settings)
+            self._settings = new_settings
+            self._brain.update_router(new_router)
+            self._sync_status_displays()
+            self.status_screen.refresh(new_settings)
+            self._on_status_notice(
+                f"CONFIG UPDATED ({self._brain.active_provider_name.upper()})",
+                is_error=False,
+            )
+            self.terminal_screen.append_system_message(
+                f"CONFIGURATION APPLIED: PROVIDER={self._brain.active_provider_name.upper()} "
+                f"MODEL={self._brain.active_model_name or 'UNSET'}",
+                is_error=False,
+            )
         except ProviderError as exc:
-            self._set_status(str(exc), is_error=True)
+            self._on_status_notice(str(exc), is_error=True)
 
-    def _on_open_settings(self) -> None:
-        if self._thread is not None:
-            return
-        dialog = SettingsDialog(self._settings, parent=self)
-        if dialog.exec() == SettingsDialog.DialogCode.Accepted:
-            new_settings = dialog.updated_settings()
-            try:
-                new_router = AIRouter(new_settings)
-                self._settings = new_settings
-                self._brain.update_router(new_router)
-                self._sync_provider_ui()
-                self._set_status(
-                    f"Settings applied ({self._brain.active_provider_name})",
-                    is_error=False,
-                )
-            except ProviderError as exc:
-                self._set_status(str(exc), is_error=True)
-
-    def _on_clear_chat(self) -> None:
+    def _on_clear_terminal(self) -> None:
         if self._thread is not None:
             return
         self._brain.clear_history()
-        self.chat_panel.clear_messages()
-        self._set_status("Session chat cleared", is_error=False)
+        self.terminal_screen.clear_terminal()
+        self._on_status_notice("TERMINAL BUFFER CLEARED", is_error=False)
 
     def _on_send_message(self, text: str) -> None:
         if self._thread is not None:
             return
 
-        self.chat_panel.add_message("You", text, role="user")
-        self.chat_panel.set_busy(True, provider_label=self._brain.active_provider_name)
-        self.provider_combo.setEnabled(False)
-        self.settings_button.setEnabled(False)
-        self._set_status(f"Requesting {self._brain.active_provider_name}...", is_error=False)
+        self._play_beep(660, 25)
+        self.terminal_screen.append_user_message(text)
+        self.terminal_screen.set_busy(True)
+        self._on_status_notice(
+            f"QUERYING {self._brain.active_provider_name.upper()}...",
+            is_error=False,
+        )
 
         thread = QThread(self)
         worker = ChatWorker(self._brain, text)
@@ -194,13 +292,18 @@ class ZetroMainWindow(QMainWindow):
         thread.start()
 
     def _on_worker_finished(self, response: ProviderResponse) -> None:
-        sender = f"ZETRO ({response.provider}:{response.model})"
-        self.chat_panel.add_message(sender, response.content, role="assistant")
-        self._set_status(f"Ready ({response.provider})", is_error=False)
+        self._play_beep(988, 30)
+        self.terminal_screen.append_ai_message(
+            response.provider,
+            response.model,
+            response.content,
+        )
+        self._on_status_notice(f"READY ({response.provider.upper()})", is_error=False)
 
     def _on_worker_error(self, error_msg: str) -> None:
-        self.chat_panel.add_message("System", error_msg, role="system")
-        self._set_status(error_msg, is_error=True)
+        self._play_beep(330, 60)
+        self.terminal_screen.append_system_message(error_msg, is_error=True)
+        self._on_status_notice(error_msg, is_error=True)
 
     def _cleanup_worker(self) -> None:
         if self._worker is not None:
@@ -209,12 +312,11 @@ class ZetroMainWindow(QMainWindow):
         if self._thread is not None:
             self._thread.deleteLater()
             self._thread = None
-        self.chat_panel.set_busy(False)
-        self.provider_combo.setEnabled(True)
-        self.settings_button.setEnabled(True)
+        self.terminal_screen.set_busy(False)
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Ensure background worker thread finishes cleanly before closing."""
+        """Ensure background worker thread and timers stop cleanly on close."""
+        self._clock_timer.stop()
         if self._thread is not None and self._thread.isRunning():
             self._thread.quit()
             self._thread.wait(3000)
