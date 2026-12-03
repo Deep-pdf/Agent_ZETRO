@@ -123,6 +123,26 @@ def test_local_stt_english_and_empty_or_silent_audio() -> None:
     mock_model.transcribe.assert_called_once()
 
 
+def test_local_stt_falls_back_to_cpu_on_cuda_runtime_error() -> None:
+    """Verify missing cublas/CUDA DLL during transcribe falls back to CPU int8."""
+    cuda_model = MagicMock()
+    cuda_model.transcribe.side_effect = RuntimeError(
+        "Library cublas64_12.dll is not found or cannot be loaded"
+    )
+    cpu_model = MagicMock()
+    cpu_model.transcribe.return_value = (
+        [SimpleNamespace(text="CPU fallback works")],
+        SimpleNamespace(language="en"),
+    )
+
+    stt = LocalSTT(model_size="base.en", model_instance=cuda_model)
+    with patch.object(stt, "_load_cpu_model", return_value=cpu_model) as mock_cpu_load:
+        result = stt.transcribe(np.ones(8000, dtype=np.float32) * 0.1, language="en")
+
+    assert result == "CPU fallback works"
+    mock_cpu_load.assert_called_once()
+
+
 def test_local_tts_female_voice_sanitization_and_stop() -> None:
     """Verify TTS selects female English voice, sanitizes markdown, and supports stop."""
     cleaned = sanitize_for_speech("Hello **user**! ```python\nprint(1)\n``` [SYS] hidden")

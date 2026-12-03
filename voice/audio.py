@@ -11,7 +11,7 @@ import numpy as np
 import sounddevice as sd
 
 SAMPLE_RATE = 16000
-DEFAULT_SPEECH_RMS_THRESHOLD = 0.008
+DEFAULT_SPEECH_RMS_THRESHOLD = 0.004
 
 
 class AudioError(Exception):

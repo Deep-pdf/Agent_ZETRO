@@ -35,6 +35,19 @@ class LocalSTT:
         """Return configured Whisper model identifier."""
         return self._model_size
 
+    def _load_cpu_model(self) -> Any:
+        from faster_whisper import WhisperModel
+
+        self._logger.info(
+            "Loading local Faster-Whisper model '%s' on CPU (int8)",
+            self._model_size,
+        )
+        return WhisperModel(
+            self._model_size,
+            device="cpu",
+            compute_type="int8",
+        )
+
     def _ensure_model(self) -> Any:
         if self._model is None:
             from faster_whisper import WhisperModel
@@ -47,12 +60,7 @@ class LocalSTT:
                     compute_type=self._compute_type,
                 )
             except Exception:
-                # Fallback to CPU int8 if CUDA runtime libraries are unavailable
-                self._model = WhisperModel(
-                    self._model_size,
-                    device="cpu",
-                    compute_type="int8",
-                )
+                self._model = self._load_cpu_model()
         return self._model
 
     @staticmethod
@@ -63,6 +71,17 @@ class LocalSTT:
         rms = float(np.sqrt(np.mean(np.square(audio))))
         return rms >= 0.001
 
+    def _run_transcribe(self, model: Any, audio: np.ndarray, language: str) -> str:
+        segments, _info = model.transcribe(
+            audio,
+            language=language or "en",
+            beam_size=1,
+            vad_filter=False,
+        )
+        return " ".join(
+            seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()
+        ).strip()
+
     def transcribe(self, audio: np.ndarray, language: str = "en") -> str:
         """Transcribe local 16kHz mono audio to text without cloud calls."""
         if not self.has_speech_energy(audio):
@@ -70,16 +89,24 @@ class LocalSTT:
 
         try:
             model = self._ensure_model()
-            segments, _info = model.transcribe(
-                audio,
-                language=language or "en",
-                beam_size=1,
-                vad_filter=False,
-            )
-            text = " ".join(
-                seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()
-            ).strip()
-            return text
+            return self._run_transcribe(model, audio, language)
+        except RuntimeError as exc:
+            err_lower = str(exc).lower()
+            if any(tok in err_lower for tok in ("cublas", "cuda", "cudnn", "dll")):
+                self._logger.warning(
+                    "CUDA runtime unavailable (%s); falling back to CPU int8.",
+                    exc,
+                )
+                try:
+                    self._model = self._load_cpu_model()
+                    return self._run_transcribe(self._model, audio, language)
+                except Exception as cpu_exc:
+                    raise STTError(
+                        f"Local transcription failed ({type(cpu_exc).__name__})."
+                    ) from cpu_exc
+            raise STTError(
+                f"Local transcription failed ({type(exc).__name__})."
+            ) from exc
         except Exception as exc:
             raise STTError(
                 f"Local transcription failed ({type(exc).__name__})."
