@@ -75,8 +75,31 @@ def test_audio_recorder_start_stop_in_memory_only() -> None:
 
     assert recorder.is_recording is False
     assert audio.shape == (160,)
+    assert recorder.has_speech is True
     fake_stream.stop.assert_called_once()
     fake_stream.close.assert_called_once()
+
+
+def test_audio_recorder_resamples_native_samplerate_fallback() -> None:
+    """Verify AudioRecorder falls back to native sample rate and resamples to 16kHz."""
+    fake_stream = MagicMock()
+    with (
+        patch(
+            "voice.audio.list_microphones",
+            return_value=[MagicMock(name="Mic48k", index=0, default_samplerate=48000.0)],
+        ),
+        patch(
+            "voice.audio.sd.InputStream",
+            side_effect=[RuntimeError("16k unsupported"), fake_stream],
+        ),
+    ):
+        recorder = AudioRecorder()
+        recorder.start()
+        recorder._audio_callback(np.ones((480, 1), dtype=np.float32) * 0.2, 480, None, None)
+        audio = recorder.stop()
+
+    # 480 samples at 48kHz (10ms) -> 160 samples at 16kHz
+    assert audio.shape == (160,)
 
 
 def test_local_stt_english_and_empty_or_silent_audio() -> None:
@@ -158,9 +181,13 @@ def test_gui_ptt_continuous_listening_gemini_ollama_and_tts(
 
     mock_recorder = MagicMock()
     mock_recorder.is_recording = False
+    mock_recorder.has_speech = False
+    mock_recorder.silence_duration.return_value = 0.0
+    mock_recorder.recording_duration.return_value = 0.0
     mock_stt = MagicMock()
     mock_tts = MagicMock()
     mock_tts.is_speaking = False
+    mock_tts.speak.return_value = True
 
     window = ZetroMainWindow(
         settings=settings,
@@ -205,8 +232,10 @@ def test_gui_ptt_continuous_listening_gemini_ollama_and_tts(
     if window._tts_thread is not None:
         window._tts_thread.wait(2000)
     qapp.processEvents()
+    qapp.processEvents()
     window._speak_response(resp)
     assert mock_tts.speak.call_count == 1
+    assert window._tts_thread is None
 
     # Continuous listening skips capture while TTS is speaking
     window._on_continuous_toggled()
@@ -217,6 +246,21 @@ def test_gui_ptt_continuous_listening_gemini_ollama_and_tts(
     mock_recorder.start.reset_mock()
     window._on_continuous_cycle()
     mock_recorder.start.assert_not_called()
+
+    # Continuous listening waits while user is speaking, then executes after 3s silence
+    mock_tts.is_speaking = False
+    mock_recorder.is_recording = True
+    mock_recorder.has_speech = True
+    mock_recorder.silence_duration.return_value = 1.5
+    mock_recorder.recording_duration.return_value = 5.0
+    with patch.object(window, "_start_transcription") as mock_transcribe:
+        window._on_continuous_cycle()
+        mock_transcribe.assert_not_called()  # Still speaking / < 3s quiet
+
+        mock_recorder.silence_duration.return_value = 3.1
+        mock_recorder.stop.return_value = np.ones(8000, dtype=np.float32) * 0.1
+        window._on_continuous_cycle()
+        mock_transcribe.assert_called_once()  # Executed after 3s silence
 
     window._stop_continuous_listening()
     assert window._voice.continuous_listening_enabled is False

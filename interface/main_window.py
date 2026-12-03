@@ -92,7 +92,7 @@ class ZetroMainWindow(QMainWindow):
         self._recorder = (
             recorder
             if recorder is not None
-            else AudioRecorder(level_callback=self._on_audio_level)
+            else AudioRecorder()
         )
         self._muted = False
         self._last_spoken_response_id: int | None = None
@@ -132,8 +132,12 @@ class ZetroMainWindow(QMainWindow):
         self._poll_timer.timeout.connect(lambda: self.start_discovery(mode="ollama"))
 
         self._continuous_timer = QTimer(self)
-        self._continuous_timer.setInterval(3500)
+        self._continuous_timer.setInterval(150)
         self._continuous_timer.timeout.connect(self._on_continuous_cycle)
+
+        self._level_timer = QTimer(self)
+        self._level_timer.setInterval(90)
+        self._level_timer.timeout.connect(self._on_poll_audio_level)
 
         if auto_discover:
             self._poll_timer.start()
@@ -633,9 +637,10 @@ class ZetroMainWindow(QMainWindow):
         )
         self._speak_response(response)
 
-    def _on_audio_level(self, level: float) -> None:
-        """Update waveform bar safely from audio callback."""
-        self.terminal_screen.waveform.set_level(level)
+    def _on_poll_audio_level(self) -> None:
+        """Poll recorder RMS level safely on the GUI thread."""
+        if self._recorder.is_recording:
+            self.terminal_screen.waveform.set_level(max(0.15, self._recorder.current_level))
 
     def _on_ptt_clicked(self) -> None:
         """Toggle Push-to-Talk microphone recording."""
@@ -648,6 +653,9 @@ class ZetroMainWindow(QMainWindow):
         if self._stt_thread is not None or self._thread is not None:
             return
 
+        if self._voice.continuous_listening_enabled:
+            self._stop_continuous_listening()
+
         if not self._recorder.is_recording:
             try:
                 self._recorder.start(self._voice.microphone_device)
@@ -656,10 +664,12 @@ class ZetroMainWindow(QMainWindow):
                 self.terminal_screen.voice_status_label.setText("VOICE: MIC UNAVAILABLE")
                 return
 
+            self._level_timer.start()
             self.terminal_screen.mic_button.setText("[ STOP REC ]")
             self.terminal_screen.voice_status_label.setText("VOICE: RECORDING...")
-            self.terminal_screen.waveform.set_active(True, 0.5)
+            self.terminal_screen.waveform.set_active(True, 0.35)
         else:
+            self._level_timer.stop()
             audio = self._recorder.stop()
             self.terminal_screen.mic_button.setText("[ MIC ]")
             self.terminal_screen.waveform.set_active(False)
@@ -738,6 +748,7 @@ class ZetroMainWindow(QMainWindow):
     def _stop_continuous_listening(self) -> None:
         self._voice.continuous_listening_enabled = False
         self._continuous_timer.stop()
+        self._level_timer.stop()
         if self._recorder.is_recording:
             self._recorder.stop()
         self.terminal_screen.listen_button.setText("[ LISTEN: OFF ]")
@@ -745,7 +756,7 @@ class ZetroMainWindow(QMainWindow):
         self.terminal_screen.voice_status_label.setText("VOICE: STANDBY")
 
     def _on_continuous_cycle(self) -> None:
-        """Capture short segments while continuous listening is explicitly enabled."""
+        """Listen continuously: wait for user to finish speaking, then 3s quiet -> execute."""
         if not self._voice.continuous_listening_enabled:
             return
         # Never capture while AI is replying or ZETRO is speaking its own response
@@ -756,22 +767,38 @@ class ZetroMainWindow(QMainWindow):
             or self._tts.is_speaking
         ):
             if self._recorder.is_recording:
+                self._level_timer.stop()
                 self._recorder.stop()
                 self.terminal_screen.waveform.set_active(False)
             return
 
-        if self._recorder.is_recording:
-            audio = self._recorder.stop()
-            self.terminal_screen.waveform.set_active(False)
-            self._start_transcription(audio)
-        else:
+        if not self._recorder.is_recording:
             try:
                 self._recorder.start(self._voice.microphone_device)
-                self.terminal_screen.waveform.set_active(True, 0.35)
+                self._level_timer.start()
+                self.terminal_screen.waveform.set_active(True, 0.25)
                 self.terminal_screen.voice_status_label.setText("LISTENING ACTIVE")
             except AudioError as exc:
                 self._stop_continuous_listening()
                 self.terminal_screen.append_system_message(str(exc), is_error=True)
+            return
+
+        # Recording is active: check speech/silence state
+        if self._recorder.has_speech:
+            self.terminal_screen.voice_status_label.setText("VOICE: SPEAKING DETECTED...")
+            if (
+                self._recorder.silence_duration() >= 3.0
+                or self._recorder.recording_duration() >= 60.0
+            ):
+                self._level_timer.stop()
+                audio = self._recorder.stop()
+                self.terminal_screen.waveform.set_active(False)
+                self._start_transcription(audio)
+        elif self._recorder.recording_duration() >= 3.0:
+            self._level_timer.stop()
+            audio = self._recorder.stop()
+            self.terminal_screen.waveform.set_active(False)
+            self._start_transcription(audio)
 
     def _speak_response(self, response: ProviderResponse) -> None:
         """Speak the final AI response locally if TTS is enabled and unmuted."""
@@ -868,6 +895,7 @@ class ZetroMainWindow(QMainWindow):
         self._clock_timer.stop()
         self._poll_timer.stop()
         self._continuous_timer.stop()
+        self._level_timer.stop()
         if self._recorder.is_recording:
             self._recorder.stop()
         self._tts.stop()

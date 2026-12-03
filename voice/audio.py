@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import threading
+import time
 from typing import Callable
 
 import numpy as np
 import sounddevice as sd
 
 SAMPLE_RATE = 16000
+DEFAULT_SPEECH_RMS_THRESHOLD = 0.008
 
 
 class AudioError(Exception):
@@ -48,35 +50,81 @@ def list_microphones() -> list[MicrophoneInfo]:
     return mics
 
 
-def resolve_device_index(device_name: str) -> int | None:
-    """Resolve a configured microphone name to its sounddevice index."""
-    if not device_name.strip():
+def resolve_device_info(device_name: str) -> MicrophoneInfo | None:
+    """Resolve a configured microphone name (or default) to MicrophoneInfo."""
+    mics = list_microphones()
+    if not mics:
         return None
-    for mic in list_microphones():
-        if mic.name == device_name:
-            return mic.index
-    return None
+    if device_name.strip():
+        for mic in mics:
+            if mic.name == device_name:
+                return mic
+    try:
+        default_in = sd.default.device[0]
+        for mic in mics:
+            if mic.index == default_in:
+                return mic
+    except Exception:
+        pass
+    return mics[0]
+
+
+def _resample_to_16k(audio: np.ndarray, orig_rate: int) -> np.ndarray:
+    """Resample 1D float32 audio from `orig_rate` to 16000 Hz using numpy."""
+    if orig_rate == SAMPLE_RATE or audio.size == 0:
+        return audio
+    duration = audio.size / float(orig_rate)
+    target_len = max(1, int(round(duration * SAMPLE_RATE)))
+    old_idx = np.linspace(0.0, 1.0, num=audio.size, endpoint=False)
+    new_idx = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
+    return np.interp(new_idx, old_idx, audio).astype(np.float32)
 
 
 class AudioRecorder:
-    """Captures 16kHz mono float32 audio into memory without saving files."""
+    """Captures mono float32 audio into memory with speech/silence tracking."""
 
     def __init__(
         self,
         samplerate: int = SAMPLE_RATE,
+        speech_threshold: float = DEFAULT_SPEECH_RMS_THRESHOLD,
         level_callback: Callable[[float], None] | None = None,
     ) -> None:
-        self._samplerate = samplerate
+        self._target_samplerate = samplerate
+        self._active_samplerate = samplerate
+        self._speech_threshold = speech_threshold
         self._level_callback = level_callback
         self._lock = threading.Lock()
         self._frames: list[np.ndarray] = []
         self._stream: sd.InputStream | None = None
         self._recording = False
 
+        self.current_level: float = 0.0
+        self._start_time: float = 0.0
+        self._last_speech_time: float = 0.0
+        self._speech_detected: bool = False
+
     @property
     def is_recording(self) -> bool:
         """Return True while microphone capture is active."""
         return self._recording
+
+    @property
+    def has_speech(self) -> bool:
+        """Return True if voice activity exceeded the threshold during capture."""
+        return self._speech_detected
+
+    def recording_duration(self) -> float:
+        """Return elapsed seconds since recording started."""
+        if not self._recording:
+            return 0.0
+        return max(0.0, time.monotonic() - self._start_time)
+
+    def silence_duration(self) -> float:
+        """Return seconds of silence since last detected speech (or start)."""
+        if not self._recording:
+            return 0.0
+        ref = self._last_speech_time if self._speech_detected else self._start_time
+        return max(0.0, time.monotonic() - ref)
 
     def _audio_callback(
         self,
@@ -90,44 +138,68 @@ class AudioRecorder:
         chunk = indata[:, 0].copy()
         with self._lock:
             self._frames.append(chunk)
-        if self._level_callback is not None and chunk.size > 0:
+        if chunk.size > 0:
             rms = float(np.sqrt(np.mean(np.square(chunk))))
-            self._level_callback(min(1.0, rms * 8.0))
+            self.current_level = min(1.0, rms * 10.0)
+            if rms >= self._speech_threshold:
+                self._speech_detected = True
+                self._last_speech_time = time.monotonic()
+            if self._level_callback is not None:
+                self._level_callback(self.current_level)
 
     def start(self, device_name: str = "") -> None:
         """Open the selected microphone stream and begin in-memory capture."""
         if self._recording:
             return
 
-        mics = list_microphones()
-        if not mics:
+        mic = resolve_device_info(device_name)
+        if mic is None:
             raise AudioError(
                 "No microphone detected. Connect a microphone and check Windows audio permissions."
             )
 
-        device_idx = resolve_device_index(device_name)
+        device_idx = mic.index if device_name.strip() else None
         with self._lock:
             self._frames.clear()
 
-        try:
-            self._stream = sd.InputStream(
-                samplerate=self._samplerate,
-                channels=1,
-                dtype="float32",
-                device=device_idx,
-                callback=self._audio_callback,
-            )
-            self._stream.start()
-            self._recording = True
-        except Exception as exc:
-            self._cleanup_stream()
-            raise AudioError(
-                f"Could not open microphone ({type(exc).__name__})."
-            ) from exc
+        now = time.monotonic()
+        self._start_time = now
+        self._last_speech_time = now
+        self._speech_detected = False
+        self.current_level = 0.0
+
+        # Try 16kHz first; fall back to device's native sample rate if needed.
+        rates_to_try = [self._target_samplerate]
+        native_rate = int(mic.default_samplerate)
+        if native_rate > 0 and native_rate != self._target_samplerate:
+            rates_to_try.append(native_rate)
+
+        last_exc: Exception | None = None
+        for rate in rates_to_try:
+            try:
+                self._stream = sd.InputStream(
+                    samplerate=rate,
+                    channels=1,
+                    dtype="float32",
+                    device=device_idx,
+                    callback=self._audio_callback,
+                )
+                self._stream.start()
+                self._active_samplerate = rate
+                self._recording = True
+                return
+            except Exception as exc:
+                last_exc = exc
+                self._cleanup_stream()
+
+        raise AudioError(
+            f"Could not open microphone ({type(last_exc).__name__ if last_exc else 'Error'})."
+        ) from last_exc
 
     def stop(self) -> np.ndarray:
-        """Stop capture, release the microphone, and return 1D float32 audio."""
+        """Stop capture, release the microphone, and return 16kHz float32 audio."""
         self._recording = False
+        self.current_level = 0.0
         self._cleanup_stream()
 
         with self._lock:
@@ -135,7 +207,8 @@ class AudioRecorder:
                 return np.array([], dtype=np.float32)
             audio = np.concatenate(self._frames).astype(np.float32)
             self._frames.clear()
-        return audio
+
+        return _resample_to_16k(audio, self._active_samplerate)
 
     def _cleanup_stream(self) -> None:
         if self._stream is not None:

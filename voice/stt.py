@@ -61,7 +61,7 @@ class LocalSTT:
         if audio.size < int(samplerate * 0.25):
             return False
         rms = float(np.sqrt(np.mean(np.square(audio))))
-        return rms >= 0.003
+        return rms >= 0.001
 
     def transcribe(self, audio: np.ndarray, language: str = "en") -> str:
         """Transcribe local 16kHz mono audio to text without cloud calls."""
@@ -74,7 +74,7 @@ class LocalSTT:
                 audio,
                 language=language or "en",
                 beam_size=1,
-                vad_filter=True,
+                vad_filter=False,
             )
             text = " ".join(
                 seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()
