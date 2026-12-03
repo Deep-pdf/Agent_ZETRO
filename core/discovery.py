@@ -1,0 +1,375 @@
+"""Automatic provider connectivity verification and Ollama model discovery."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from typing import Any
+import urllib.error
+import urllib.request
+
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
+import openai
+
+from config.settings import Settings
+
+
+class ConnectionStatus:
+    """Canonical provider connection status labels."""
+
+    CONNECTED = "CONNECTED"
+    NOT_CONFIGURED = "NOT CONFIGURED"
+    DISCONNECTED = "DISCONNECTED"
+    AUTHENTICATION_FAILED = "AUTHENTICATION FAILED"
+    MODEL_NOT_INSTALLED = "MODEL NOT INSTALLED"
+    NO_LOCAL_MODELS = "NO LOCAL MODELS"
+    QUOTA_EXCEEDED = "QUOTA EXCEEDED"
+    CHECKING = "CHECKING"
+    ERROR = "ERROR"
+
+
+@dataclass(frozen=True)
+class OllamaModelInfo:
+    """Metadata for a locally installed Ollama model."""
+
+    name: str
+    size_bytes: int | None = None
+    family: str | None = None
+    parameter_size: str | None = None
+
+
+@dataclass(frozen=True)
+class ProviderStatus:
+    """Verified connection state and model metadata for a single provider."""
+
+    provider: str
+    status: str
+    model: str
+    detail: str
+    available_models: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DiscoverySnapshot:
+    """Aggregated provider verification and local model discovery results."""
+
+    gemini: ProviderStatus
+    openai: ProviderStatus
+    ollama: ProviderStatus
+    ollama_models: tuple[OllamaModelInfo, ...] = ()
+
+
+def discover_ollama(
+    base_url: str,
+    configured_model: str,
+    timeout: float = 3.0,
+) -> tuple[ProviderStatus, tuple[OllamaModelInfo, ...]]:
+    """Query Ollama's `/api/tags` endpoint to discover installed local models."""
+    cleaned_url = base_url.strip().rstrip("/")
+    if not cleaned_url:
+        return (
+            ProviderStatus(
+                provider="ollama",
+                status=ConnectionStatus.NOT_CONFIGURED,
+                model="",
+                detail="OLLAMA_BASE_URL is not configured.",
+            ),
+            (),
+        )
+
+    endpoint = f"{cleaned_url}/api/tags"
+    request = urllib.request.Request(url=endpoint, method="GET")
+
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            raw_data = resp.read().decode("utf-8")
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return (
+            ProviderStatus(
+                provider="ollama",
+                status=ConnectionStatus.DISCONNECTED,
+                model=configured_model,
+                detail=f"Ollama API unreachable at {cleaned_url}.",
+            ),
+            (),
+        )
+    except Exception as exc:
+        return (
+            ProviderStatus(
+                provider="ollama",
+                status=ConnectionStatus.ERROR,
+                model=configured_model,
+                detail=f"Ollama discovery error ({type(exc).__name__}).",
+            ),
+            (),
+        )
+
+    try:
+        parsed = json.loads(raw_data)
+    except json.JSONDecodeError:
+        return (
+            ProviderStatus(
+                provider="ollama",
+                status=ConnectionStatus.ERROR,
+                model=configured_model,
+                detail="Ollama returned invalid JSON from /api/tags.",
+            ),
+            (),
+        )
+
+    raw_models = parsed.get("models") if isinstance(parsed, dict) else None
+    models: list[OllamaModelInfo] = []
+    if isinstance(raw_models, list):
+        for item in raw_models:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name", "")).strip()
+            if not name:
+                continue
+            details = item.get("details") if isinstance(item.get("details"), dict) else {}
+            size_val = item.get("size")
+            models.append(
+                OllamaModelInfo(
+                    name=name,
+                    size_bytes=int(size_val) if isinstance(size_val, int) else None,
+                    family=str(details.get("family")) if details.get("family") else None,
+                    parameter_size=str(details.get("parameter_size"))
+                    if details.get("parameter_size")
+                    else None,
+                )
+            )
+
+    installed_names = tuple(m.name for m in models)
+    if not installed_names:
+        return (
+            ProviderStatus(
+                provider="ollama",
+                status=ConnectionStatus.NO_LOCAL_MODELS,
+                model="",
+                detail="No local Ollama models installed. Run: ollama pull <model>",
+                available_models=(),
+            ),
+            (),
+        )
+
+    target = configured_model.strip()
+    if target and target in installed_names:
+        return (
+            ProviderStatus(
+                provider="ollama",
+                status=ConnectionStatus.CONNECTED,
+                model=target,
+                detail=f"{len(installed_names)} local model(s) installed.",
+                available_models=installed_names,
+            ),
+            tuple(models),
+        )
+
+    if target:
+        return (
+            ProviderStatus(
+                provider="ollama",
+                status=ConnectionStatus.MODEL_NOT_INSTALLED,
+                model=target,
+                detail=f"Model '{target}' is not installed locally.",
+                available_models=installed_names,
+            ),
+            tuple(models),
+        )
+
+    # No pre-configured model: select the first installed model.
+    return (
+        ProviderStatus(
+            provider="ollama",
+            status=ConnectionStatus.CONNECTED,
+            model=installed_names[0],
+            detail=f"{len(installed_names)} local model(s) installed.",
+            available_models=installed_names,
+        ),
+        tuple(models),
+    )
+
+
+def verify_gemini(
+    api_key: str | None,
+    model: str,
+    client: Any | None = None,
+) -> ProviderStatus:
+    """Verify Gemini API key and model reachability with a lightweight metadata call."""
+    cleaned_key = api_key.strip() if api_key else ""
+    cleaned_model = model.strip()
+
+    if not cleaned_key:
+        return ProviderStatus(
+            provider="gemini",
+            status=ConnectionStatus.NOT_CONFIGURED,
+            model=cleaned_model,
+            detail="GEMINI_API_KEY is not configured.",
+            available_models=(cleaned_model,) if cleaned_model else (),
+        )
+    if not cleaned_model:
+        return ProviderStatus(
+            provider="gemini",
+            status=ConnectionStatus.NOT_CONFIGURED,
+            model="",
+            detail="GEMINI_MODEL is not configured.",
+            available_models=(),
+        )
+
+    try:
+        active_client = (
+            client
+            if client is not None
+            else genai.Client(
+                api_key=cleaned_key,
+                http_options=genai_types.HttpOptions(
+                    retry_options=genai_types.HttpRetryOptions(attempts=1)
+                ),
+            )
+        )
+        active_client.models.get(model=cleaned_model)
+        return ProviderStatus(
+            provider="gemini",
+            status=ConnectionStatus.CONNECTED,
+            model=cleaned_model,
+            detail="Gemini API verified.",
+            available_models=(cleaned_model,),
+        )
+    except genai_errors.APIError as exc:
+        code = getattr(exc, "code", None)
+        if code in (401, 403):
+            status = ConnectionStatus.AUTHENTICATION_FAILED
+            detail = f"Gemini authentication failed (HTTP {code})."
+        elif code == 429:
+            status = ConnectionStatus.QUOTA_EXCEEDED
+            detail = "Gemini quota or rate limit exceeded (HTTP 429)."
+        elif code in (500, 502, 503, 504):
+            status = ConnectionStatus.DISCONNECTED
+            detail = f"Gemini service temporarily unavailable (HTTP {code})."
+        else:
+            status = ConnectionStatus.ERROR
+            detail = f"Gemini validation error (HTTP {code or 'unknown'})."
+        return ProviderStatus(
+            provider="gemini",
+            status=status,
+            model=cleaned_model,
+            detail=detail,
+            available_models=(cleaned_model,),
+        )
+    except (TimeoutError, ConnectionError, OSError):
+        return ProviderStatus(
+            provider="gemini",
+            status=ConnectionStatus.DISCONNECTED,
+            model=cleaned_model,
+            detail="Network error contacting Gemini API.",
+            available_models=(cleaned_model,),
+        )
+    except Exception as exc:
+        return ProviderStatus(
+            provider="gemini",
+            status=ConnectionStatus.ERROR,
+            model=cleaned_model,
+            detail=f"Unexpected Gemini verification error ({type(exc).__name__}).",
+            available_models=(cleaned_model,),
+        )
+
+
+def verify_openai(
+    api_key: str | None,
+    model: str,
+    client: Any | None = None,
+    timeout: float = 5.0,
+) -> ProviderStatus:
+    """Verify OpenAI API key and connectivity with a lightweight model retrieve call."""
+    cleaned_key = api_key.strip() if api_key else ""
+    cleaned_model = model.strip()
+
+    if not cleaned_key:
+        return ProviderStatus(
+            provider="openai",
+            status=ConnectionStatus.NOT_CONFIGURED,
+            model=cleaned_model,
+            detail="OPENAI_API_KEY is not configured.",
+            available_models=(cleaned_model,) if cleaned_model else (),
+        )
+    if not cleaned_model:
+        return ProviderStatus(
+            provider="openai",
+            status=ConnectionStatus.NOT_CONFIGURED,
+            model="",
+            detail="OPENAI_MODEL is not configured.",
+            available_models=(),
+        )
+
+    try:
+        active_client = (
+            client
+            if client is not None
+            else openai.OpenAI(api_key=cleaned_key, timeout=timeout, max_retries=0)
+        )
+        active_client.models.retrieve(cleaned_model)
+        return ProviderStatus(
+            provider="openai",
+            status=ConnectionStatus.CONNECTED,
+            model=cleaned_model,
+            detail="OpenAI API verified.",
+            available_models=(cleaned_model,),
+        )
+    except openai.AuthenticationError:
+        return ProviderStatus(
+            provider="openai",
+            status=ConnectionStatus.AUTHENTICATION_FAILED,
+            model=cleaned_model,
+            detail="OpenAI authentication failed (invalid API key).",
+            available_models=(cleaned_model,),
+        )
+    except openai.RateLimitError:
+        return ProviderStatus(
+            provider="openai",
+            status=ConnectionStatus.QUOTA_EXCEEDED,
+            model=cleaned_model,
+            detail="OpenAI quota or rate limit exceeded.",
+            available_models=(cleaned_model,),
+        )
+    except (openai.APIConnectionError, openai.APITimeoutError, TimeoutError, ConnectionError, OSError):
+        return ProviderStatus(
+            provider="openai",
+            status=ConnectionStatus.DISCONNECTED,
+            model=cleaned_model,
+            detail="Network error contacting OpenAI API.",
+            available_models=(cleaned_model,),
+        )
+    except openai.NotFoundError:
+        return ProviderStatus(
+            provider="openai",
+            status=ConnectionStatus.ERROR,
+            model=cleaned_model,
+            detail=f"OpenAI model '{cleaned_model}' not found.",
+            available_models=(cleaned_model,),
+        )
+    except Exception as exc:
+        return ProviderStatus(
+            provider="openai",
+            status=ConnectionStatus.ERROR,
+            model=cleaned_model,
+            detail=f"OpenAI verification error ({type(exc).__name__}).",
+            available_models=(cleaned_model,),
+        )
+
+
+def run_full_discovery(settings: Settings) -> DiscoverySnapshot:
+    """Verify all providers and discover locally installed Ollama models."""
+    gemini_status = verify_gemini(settings.gemini_api_key, settings.gemini_model)
+    openai_status = verify_openai(settings.openai_api_key, settings.openai_model)
+    ollama_status, ollama_models = discover_ollama(
+        settings.ollama_base_url,
+        settings.ollama_model,
+    )
+    return DiscoverySnapshot(
+        gemini=gemini_status,
+        openai=openai_status,
+        ollama=ollama_status,
+        ollama_models=ollama_models,
+    )

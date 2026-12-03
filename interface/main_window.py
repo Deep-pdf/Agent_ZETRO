@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 import logging
 import time
@@ -10,6 +11,7 @@ from PySide6.QtCore import QThread, QTimer
 from PySide6.QtGui import QCloseEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -20,8 +22,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from config.preferences import save_user_preferences
 from config.settings import Settings
 from core.brain import ZetroBrain
+from core.discovery import (
+    ConnectionStatus,
+    DiscoverySnapshot,
+    ProviderStatus,
+)
 from core.router import AIRouter
 from interface.crt_effects import CRTOverlay
 from interface.screens import (
@@ -32,7 +40,7 @@ from interface.screens import (
     TerminalScreen,
 )
 from interface.theme import ThemeConfig, build_stylesheet
-from interface.worker import ChatWorker
+from interface.worker import ChatWorker, DiscoveryWorker
 from providers.base_provider import ProviderError, ProviderResponse
 
 
@@ -47,11 +55,23 @@ class ZetroMainWindow(QMainWindow):
         "SETTINGS",
     )
 
+    _OK_STATUSES: frozenset[str] = frozenset({ConnectionStatus.CONNECTED})
+    _WARN_STATUSES: frozenset[str] = frozenset(
+        {
+            ConnectionStatus.CHECKING,
+            ConnectionStatus.NOT_CONFIGURED,
+            ConnectionStatus.MODEL_NOT_INSTALLED,
+            ConnectionStatus.NO_LOCAL_MODELS,
+        }
+    )
+
     def __init__(
         self,
         settings: Settings,
         brain: ZetroBrain,
         theme: ThemeConfig | None = None,
+        auto_discover: bool = True,
+        poll_interval_ms: int = 20000,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -60,8 +80,13 @@ class ZetroMainWindow(QMainWindow):
         self._theme = theme if theme is not None else ThemeConfig()
         self._start_time = time.monotonic()
         self._logger = logging.getLogger("zetro.gui")
+        self._snapshot: DiscoverySnapshot | None = None
+        self._last_logged_statuses: dict[str, str] = {}
+
         self._thread: QThread | None = None
         self._worker: ChatWorker | None = None
+        self._discovery_thread: QThread | None = None
+        self._discovery_worker: DiscoveryWorker | None = None
 
         self.setWindowTitle("ZETRO — ROBOTIC INTELLIGENCE TERMINAL [ZTRO-01]")
         self.resize(1120, 740)
@@ -69,6 +94,7 @@ class ZetroMainWindow(QMainWindow):
 
         self._build_ui()
         self._apply_theme(self._theme)
+        self._populate_provider_and_model_controls()
         self._sync_status_displays()
         self.switch_tab(1)  # Start on [ TERMINAL ]
 
@@ -77,6 +103,14 @@ class ZetroMainWindow(QMainWindow):
         self._clock_timer.timeout.connect(self._update_clock)
         self._clock_timer.start()
         self._update_clock()
+
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(max(5000, poll_interval_ms))
+        self._poll_timer.timeout.connect(lambda: self.start_discovery(mode="ollama"))
+
+        if auto_discover:
+            self._poll_timer.start()
+            QTimer.singleShot(50, lambda: self.start_discovery(mode="all"))
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -106,8 +140,8 @@ class ZetroMainWindow(QMainWindow):
 
         header_layout.addStretch()
 
-        self.link_label = QLabel("LINK: ESTABLISHED")
-        self.link_label.setObjectName("StatusOk")
+        self.link_label = QLabel(f"STATUS: {ConnectionStatus.CHECKING}")
+        self.link_label.setObjectName("StatusWarn")
         header_layout.addWidget(self.link_label)
 
         self.clock_label = QLabel("00:00:00")
@@ -129,7 +163,33 @@ class ZetroMainWindow(QMainWindow):
         nav_row.addStretch()
         root.addLayout(nav_row)
 
-        # 3. Stacked Screens
+        # 3. AI Control Center Bar (Dynamic Provider + Model Selector)
+        control_frame = QFrame()
+        control_frame.setObjectName("PipPanel")
+        control_layout = QHBoxLayout(control_frame)
+        control_layout.setContentsMargins(12, 6, 12, 6)
+        control_layout.setSpacing(10)
+
+        control_layout.addWidget(QLabel("AI PROVIDER:"))
+        self.provider_combo = QComboBox()
+        self.provider_combo.addItems(["gemini", "openai", "ollama"])
+        self.provider_combo.setMinimumWidth(120)
+        self.provider_combo.currentTextChanged.connect(self._on_provider_combo_changed)
+        control_layout.addWidget(self.provider_combo)
+
+        control_layout.addWidget(QLabel("AI MODEL:"))
+        self.model_combo = QComboBox()
+        self.model_combo.setMinimumWidth(220)
+        self.model_combo.currentTextChanged.connect(self._on_model_combo_changed)
+        control_layout.addWidget(self.model_combo, stretch=1)
+
+        self.provider_status_label = QLabel(ConnectionStatus.CHECKING)
+        self.provider_status_label.setObjectName("StatusWarn")
+        control_layout.addWidget(self.provider_status_label)
+
+        root.addWidget(control_frame)
+
+        # 4. Stacked Screens
         self.stack = QStackedWidget()
         self.status_screen = StatusScreen(self._settings, self._brain, self._start_time)
         self.terminal_screen = TerminalScreen(self._theme)
@@ -149,7 +209,7 @@ class ZetroMainWindow(QMainWindow):
         self.stack.addWidget(self.settings_screen)  # 4
         root.addWidget(self.stack, stretch=1)
 
-        # 4. Bottom Pip-Boy Status Footer
+        # 5. Bottom Pip-Boy Status Footer
         footer_frame = QFrame()
         footer_frame.setObjectName("ChassisFooter")
         footer_layout = QHBoxLayout(footer_frame)
@@ -159,7 +219,7 @@ class ZetroMainWindow(QMainWindow):
         footer_layout.addWidget(self.footer_left)
         footer_layout.addStretch()
 
-        self.footer_center = QLabel("STATUS: READY")
+        self.footer_center = QLabel("STATUS: INITIALIZING")
         footer_layout.addWidget(self.footer_center)
         footer_layout.addStretch()
 
@@ -167,7 +227,7 @@ class ZetroMainWindow(QMainWindow):
         footer_layout.addWidget(self.footer_right)
         root.addWidget(footer_frame)
 
-        # 5. CRT Overlay (non-interactive)
+        # 6. CRT Overlay (non-interactive)
         self.crt_overlay = CRTOverlay(self._theme, parent=central)
         self.crt_overlay.setGeometry(central.rect())
         self.crt_overlay.raise_()
@@ -189,7 +249,7 @@ class ZetroMainWindow(QMainWindow):
             btn.style().polish(btn)
 
         if index == 0:
-            self.status_screen.refresh(self._settings)
+            self.status_screen.refresh(self._settings, self._snapshot)
         elif index == 2:
             self.memory_screen.refresh()
 
@@ -219,22 +279,208 @@ class ZetroMainWindow(QMainWindow):
         self.terminal_screen.apply_theme(theme)
         self.crt_overlay.apply_config(theme)
 
+    def start_discovery(self, mode: str = "all") -> None:
+        """Launch background provider verification / Ollama discovery if idle."""
+        if self._discovery_thread is not None:
+            return
+
+        if mode == "all":
+            self._set_provider_status_badge(ConnectionStatus.CHECKING, "Verifying providers...")
+
+        thread = QThread(self)
+        worker = DiscoveryWorker(
+            settings=self._settings,
+            mode=mode,
+            previous_snapshot=self._snapshot,
+        )
+        worker.moveToThread(thread)
+
+        thread.started.connect(worker.run)
+        worker.finished.connect(self.apply_discovery_snapshot)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(self._cleanup_discovery_worker)
+
+        self._discovery_thread = thread
+        self._discovery_worker = worker
+        thread.start()
+
+    def apply_discovery_snapshot(self, snapshot: DiscoverySnapshot) -> None:
+        """Apply discovered Ollama models and verified provider statuses to UI."""
+        self._snapshot = snapshot
+        self._log_status_changes(snapshot)
+
+        # If Ollama has local models and configured ollama_model is missing,
+        # automatically select the first installed model.
+        installed = [m.name for m in snapshot.ollama_models]
+        if installed and self._settings.ollama_model not in installed:
+            chosen = installed[0]
+            self._settings = replace(self._settings, ollama_model=chosen)
+            self._brain.update_router(AIRouter(self._settings))
+            save_user_preferences(self._settings)
+            self.settings_screen.sync_from_settings(self._settings)
+            updated_ollama = ProviderStatus(
+                provider="ollama",
+                status=ConnectionStatus.CONNECTED,
+                model=chosen,
+                detail=f"{len(installed)} local model(s) installed.",
+                available_models=tuple(installed),
+            )
+            self._snapshot = DiscoverySnapshot(
+                gemini=snapshot.gemini,
+                openai=snapshot.openai,
+                ollama=updated_ollama,
+                ollama_models=snapshot.ollama_models,
+            )
+
+        self._populate_provider_and_model_controls()
+        self._sync_status_displays()
+        self.status_screen.refresh(self._settings, self._snapshot)
+
+    def _log_status_changes(self, snapshot: DiscoverySnapshot) -> None:
+        """Log provider status transitions only when they change (no spam)."""
+        for p_status in (snapshot.gemini, snapshot.openai, snapshot.ollama):
+            prev = self._last_logged_statuses.get(p_status.provider)
+            if prev != p_status.status:
+                self._last_logged_statuses[p_status.provider] = p_status.status
+                self._logger.info(
+                    "Provider %s status -> %s (%s)",
+                    p_status.provider,
+                    p_status.status,
+                    p_status.detail,
+                )
+
+    def _cleanup_discovery_worker(self) -> None:
+        if self._discovery_worker is not None:
+            self._discovery_worker.deleteLater()
+            self._discovery_worker = None
+        if self._discovery_thread is not None:
+            self._discovery_thread.deleteLater()
+            self._discovery_thread = None
+
+    def _active_provider_status(self) -> ProviderStatus | None:
+        if self._snapshot is None:
+            return None
+        mode = self._brain.active_provider_name
+        return {
+            "gemini": self._snapshot.gemini,
+            "openai": self._snapshot.openai,
+            "ollama": self._snapshot.ollama,
+        }.get(mode)
+
+    def _populate_provider_and_model_controls(self) -> None:
+        """Populate provider and model dropdowns without triggering feedback loops."""
+        mode = self._brain.active_provider_name
+        self.provider_combo.blockSignals(True)
+        p_idx = self.provider_combo.findText(mode)
+        if p_idx >= 0:
+            self.provider_combo.setCurrentIndex(p_idx)
+        self.provider_combo.blockSignals(False)
+
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+
+        if mode == "ollama":
+            if self._snapshot is not None:
+                models = [m.name for m in self._snapshot.ollama_models]
+            else:
+                models = []
+            if models:
+                self.model_combo.addItems(models)
+                m_idx = self.model_combo.findText(self._settings.ollama_model)
+                if m_idx >= 0:
+                    self.model_combo.setCurrentIndex(m_idx)
+                self.model_combo.setEnabled(True)
+            else:
+                self.model_combo.setEnabled(False)
+        elif mode == "gemini":
+            if self._settings.gemini_model:
+                self.model_combo.addItem(self._settings.gemini_model)
+            self.model_combo.setEnabled(self.model_combo.count() > 0)
+        elif mode == "openai":
+            if self._settings.openai_model:
+                self.model_combo.addItem(self._settings.openai_model)
+            self.model_combo.setEnabled(self.model_combo.count() > 0)
+
+        self.model_combo.blockSignals(False)
+
+    def _set_provider_status_badge(self, status_text: str, detail: str = "") -> None:
+        if status_text in self._OK_STATUSES:
+            obj = "StatusOk"
+        elif status_text in self._WARN_STATUSES:
+            obj = "StatusWarn"
+        else:
+            obj = "StatusErr"
+
+        self.provider_status_label.setText(status_text)
+        self.provider_status_label.setToolTip(detail or status_text)
+        self.provider_status_label.setObjectName(obj)
+        self.provider_status_label.style().unpolish(self.provider_status_label)
+        self.provider_status_label.style().polish(self.provider_status_label)
+
+        self.link_label.setText(f"LINK: {status_text}")
+        self.link_label.setObjectName(obj)
+        self.link_label.style().unpolish(self.link_label)
+        self.link_label.style().polish(self.link_label)
+
+        if detail:
+            self.footer_center.setText(f"STATUS: {detail}")
+
     def _sync_status_displays(self) -> None:
         provider = self._brain.active_provider_name.upper()
         model = self._brain.active_model_name or "UNSET"
-        self.terminal_screen.set_connection_meta(provider, model, healthy=True)
+        p_status = self._active_provider_status()
+
+        if p_status is None:
+            self._set_provider_status_badge(ConnectionStatus.CHECKING, "Checking provider...")
+            healthy = True
+        else:
+            self._set_provider_status_badge(p_status.status, p_status.detail)
+            healthy = p_status.status == ConnectionStatus.CONNECTED
+
+        self.terminal_screen.set_connection_meta(provider, model, healthy=healthy)
         self.footer_left.setText(f"PROVIDER: {provider} | MODEL: {model}")
 
         mem = self._brain.memory_manager
         mem_count = len(mem.list_memories(limit=500)) if mem is not None else 0
         self.footer_right.setText(f"ARCHIVE: {mem_count} RECORDS")
 
+    def _on_provider_combo_changed(self, mode: str) -> None:
+        if self._thread is not None:
+            return
+        try:
+            self._brain.switch_provider(mode)
+            self._settings = replace(self._settings, provider=mode)
+            save_user_preferences(self._settings)
+            self.settings_screen.sync_from_settings(self._settings)
+            self._populate_provider_and_model_controls()
+            self._sync_status_displays()
+            if mode == "ollama":
+                self.start_discovery(mode="ollama")
+        except ProviderError as exc:
+            self._set_provider_status_badge(ConnectionStatus.ERROR, str(exc))
+
+    def _on_model_combo_changed(self, model_name: str) -> None:
+        if self._thread is not None or not model_name.strip():
+            return
+        mode = self._brain.active_provider_name
+        cleaned = model_name.strip()
+        if mode == "ollama":
+            self._settings = replace(self._settings, ollama_model=cleaned)
+        elif mode == "gemini":
+            self._settings = replace(self._settings, gemini_model=cleaned)
+        elif mode == "openai":
+            self._settings = replace(self._settings, openai_model=cleaned)
+
+        self._brain.update_router(AIRouter(self._settings))
+        save_user_preferences(self._settings)
+        self.settings_screen.sync_from_settings(self._settings)
+        self._sync_status_displays()
+        self.start_discovery(mode=mode)
+
     def _on_status_notice(self, message: str, is_error: bool) -> None:
         self.footer_center.setText(f"STATUS: {message}")
-        self.link_label.setText("LINK: FAULT" if is_error else "LINK: ESTABLISHED")
-        self.link_label.setObjectName("StatusErr" if is_error else "StatusOk")
-        self.link_label.style().unpolish(self.link_label)
-        self.link_label.style().polish(self.link_label)
+        if is_error:
+            self._set_provider_status_badge(ConnectionStatus.ERROR, message)
         self._sync_status_displays()
 
     def _on_settings_applied(self, new_settings: Settings, new_theme: ThemeConfig) -> None:
@@ -243,26 +489,25 @@ class ZetroMainWindow(QMainWindow):
             new_router = AIRouter(new_settings)
             self._settings = new_settings
             self._brain.update_router(new_router)
+            save_user_preferences(self._settings)
+            self._populate_provider_and_model_controls()
             self._sync_status_displays()
-            self.status_screen.refresh(new_settings)
-            self._on_status_notice(
-                f"CONFIG UPDATED ({self._brain.active_provider_name.upper()})",
-                is_error=False,
-            )
+            self.status_screen.refresh(new_settings, self._snapshot)
             self.terminal_screen.append_system_message(
                 f"CONFIGURATION APPLIED: PROVIDER={self._brain.active_provider_name.upper()} "
                 f"MODEL={self._brain.active_model_name or 'UNSET'}",
                 is_error=False,
             )
+            self.start_discovery(mode="all")
         except ProviderError as exc:
-            self._on_status_notice(str(exc), is_error=True)
+            self._set_provider_status_badge(ConnectionStatus.ERROR, str(exc))
 
     def _on_clear_terminal(self) -> None:
         if self._thread is not None:
             return
         self._brain.clear_history()
         self.terminal_screen.clear_terminal()
-        self._on_status_notice("TERMINAL BUFFER CLEARED", is_error=False)
+        self.footer_center.setText("STATUS: TERMINAL BUFFER CLEARED")
 
     def _on_send_message(self, text: str) -> None:
         if self._thread is not None:
@@ -271,9 +516,10 @@ class ZetroMainWindow(QMainWindow):
         self._play_beep(660, 25)
         self.terminal_screen.append_user_message(text)
         self.terminal_screen.set_busy(True)
-        self._on_status_notice(
-            f"QUERYING {self._brain.active_provider_name.upper()}...",
-            is_error=False,
+        self.provider_combo.setEnabled(False)
+        self.model_combo.setEnabled(False)
+        self.footer_center.setText(
+            f"STATUS: QUERYING {self._brain.active_provider_name.upper()}..."
         )
 
         thread = QThread(self)
@@ -298,12 +544,12 @@ class ZetroMainWindow(QMainWindow):
             response.model,
             response.content,
         )
-        self._on_status_notice(f"READY ({response.provider.upper()})", is_error=False)
+        self.footer_center.setText(f"STATUS: READY ({response.provider.upper()})")
 
     def _on_worker_error(self, error_msg: str) -> None:
         self._play_beep(330, 60)
         self.terminal_screen.append_system_message(error_msg, is_error=True)
-        self._on_status_notice(error_msg, is_error=True)
+        self.footer_center.setText(f"STATUS: {error_msg}")
 
     def _cleanup_worker(self) -> None:
         if self._worker is not None:
@@ -313,11 +559,19 @@ class ZetroMainWindow(QMainWindow):
             self._thread.deleteLater()
             self._thread = None
         self.terminal_screen.set_busy(False)
+        self.provider_combo.setEnabled(True)
+        self._populate_provider_and_model_controls()
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Ensure background worker thread and timers stop cleanly on close."""
+        """Ensure background worker threads and timers stop cleanly on close."""
         self._clock_timer.stop()
-        if self._thread is not None and self._thread.isRunning():
-            self._thread.quit()
-            self._thread.wait(3000)
+        self._poll_timer.stop()
+        self.terminal_screen._cursor_timer.stop()
+        self.terminal_screen._spinner_timer.stop()
+        self.terminal_screen._typing_timer.stop()
+        self.crt_overlay._flicker_timer.stop()
+        for thread in (self._thread, self._discovery_thread):
+            if thread is not None and thread.isRunning():
+                thread.quit()
+                thread.wait(3000)
         super().closeEvent(event)

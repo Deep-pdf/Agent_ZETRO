@@ -48,14 +48,6 @@ class _StubProvider(BaseProvider):
         return ProviderResponse(content=self._reply, model=self._model, provider=self._name)
 
 
-@pytest.fixture(scope="module")
-def qapp() -> QApplication:
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-    return app
-
-
 def _make_window(tmp_path: Path) -> ZetroMainWindow:
     settings = Settings(
         provider="gemini",
@@ -75,7 +67,12 @@ def _make_window(tmp_path: Path) -> ZetroMainWindow:
     memory = MemoryManager(db_path=settings.db_path)
     brain = ZetroBrain(router, memory_manager=memory)
     theme = ThemeConfig(typing_animation_enabled=False)
-    return ZetroMainWindow(settings=settings, brain=brain, theme=theme)
+    return ZetroMainWindow(
+        settings=settings,
+        brain=brain,
+        theme=theme,
+        auto_discover=False,
+    )
 
 
 def test_main_window_chassis_and_navigation(qapp: QApplication, tmp_path: Path) -> None:
@@ -186,7 +183,8 @@ def test_settings_screen_hides_api_keys_and_toggles_crt(
     settings_screen.openai_model_input.setText("gpt-4.1-mini")
     settings_screen.crt_checkbox.setChecked(False)
     settings_screen.theme_combo.setCurrentText("amber_crt")
-    settings_screen._on_apply()
+    with patch("interface.main_window.save_user_preferences"):
+        settings_screen._on_apply()
 
     assert window._brain.active_provider_name == "openai"
     assert window._brain.active_model_name == "gpt-4.1-mini"

@@ -8,6 +8,7 @@ import sys
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from config.logging_config import setup_logging
+from config.preferences import load_user_preferences
 from config.settings import Settings, get_settings
 from core.brain import ZetroBrain
 from core.health import run_health_check
@@ -20,7 +21,7 @@ from providers.base_provider import ProviderError
 
 def launch_gui(settings: Settings | None = None) -> int:
     """Initialize services and start the ZETRO RobCo/Pip-Boy desktop GUI."""
-    active_settings = settings if settings is not None else get_settings()
+    active_settings = settings if settings is not None else load_user_preferences(get_settings())
     logger = setup_logging(
         log_level=active_settings.log_level,
         log_dir=active_settings.log_dir,

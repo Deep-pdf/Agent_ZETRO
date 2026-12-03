@@ -25,6 +25,7 @@ logs/*.log.*
 *.db
 *.sqlite
 *.sqlite3
+memory/preferences.json
 
 # IDE & OS files
 .vscode/

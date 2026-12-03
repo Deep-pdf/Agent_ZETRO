@@ -1,10 +1,18 @@
-"""Background worker for non-blocking AI requests in the ZETRO GUI."""
+"""Background workers for non-blocking AI requests and discovery in ZETRO GUI."""
 
 from __future__ import annotations
 
 from PySide6.QtCore import QObject, Signal, Slot
 
+from config.settings import Settings
 from core.brain import ZetroBrain
+from core.discovery import (
+    DiscoverySnapshot,
+    discover_ollama,
+    run_full_discovery,
+    verify_gemini,
+    verify_openai,
+)
 from providers.base_provider import ProviderError
 
 
@@ -29,3 +37,58 @@ class ChatWorker(QObject):
             self.error.emit(str(exc))
         except Exception as exc:
             self.error.emit(f"Unexpected error: {type(exc).__name__}")
+
+
+class DiscoveryWorker(QObject):
+    """Runs provider connectivity checks and Ollama model discovery off the GUI thread."""
+
+    finished = Signal(object)
+
+    def __init__(
+        self,
+        settings: Settings,
+        mode: str = "all",
+        previous_snapshot: DiscoverySnapshot | None = None,
+    ) -> None:
+        super().__init__()
+        self._settings = settings
+        self._mode = mode  # 'all', 'ollama', 'gemini', or 'openai'
+        self._previous = previous_snapshot
+
+    @Slot()
+    def run(self) -> None:
+        """Execute discovery/verification and emit a DiscoverySnapshot."""
+        if self._mode == "all" or self._previous is None:
+            snapshot = run_full_discovery(self._settings)
+            self.finished.emit(snapshot)
+            return
+
+        gemini = self._previous.gemini
+        openai = self._previous.openai
+        ollama = self._previous.ollama
+        ollama_models = self._previous.ollama_models
+
+        if self._mode == "ollama":
+            ollama, ollama_models = discover_ollama(
+                self._settings.ollama_base_url,
+                self._settings.ollama_model,
+            )
+        elif self._mode == "gemini":
+            gemini = verify_gemini(
+                self._settings.gemini_api_key,
+                self._settings.gemini_model,
+            )
+        elif self._mode == "openai":
+            openai = verify_openai(
+                self._settings.openai_api_key,
+                self._settings.openai_model,
+            )
+
+        self.finished.emit(
+            DiscoverySnapshot(
+                gemini=gemini,
+                openai=openai,
+                ollama=ollama,
+                ollama_models=ollama_models,
+            )
+        )

@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 
 from config.settings import Settings
 from core.brain import ZetroBrain
+from core.discovery import ConnectionStatus, DiscoverySnapshot
 from interface.theme import ThemeConfig
 from memory.manager import MemoryManager
 
@@ -274,6 +275,7 @@ class StatusScreen(QWidget):
         self._settings = settings
         self._brain = brain
         self._start_time = start_time
+        self._snapshot: DiscoverySnapshot | None = None
         self._build_ui()
         self.refresh(settings)
 
@@ -326,9 +328,15 @@ class StatusScreen(QWidget):
 
         self.category_list.setCurrentRow(0)
 
-    def refresh(self, settings: Settings) -> None:
-        """Refresh telemetry data from current Settings, Brain, and Memory."""
+    def refresh(
+        self,
+        settings: Settings,
+        snapshot: DiscoverySnapshot | None = None,
+    ) -> None:
+        """Refresh telemetry data from current Settings, Brain, and Discovery."""
         self._settings = settings
+        if snapshot is not None:
+            self._snapshot = snapshot
         self._on_category_changed(max(0, self.category_list.currentRow()))
 
     def _on_category_changed(self, row: int) -> None:
@@ -346,20 +354,50 @@ class StatusScreen(QWidget):
         hours, mins = divmod(mins, 60)
 
         if idx == 0:
-            provider = self._brain.active_provider_name.upper()
-            model = self._brain.active_model_name or "NOT SET"
-            key_state = {
-                "GEMINI": "CONFIGURED" if self._settings.has_gemini_key else "MISSING",
-                "OPENAI": "CONFIGURED" if self._settings.has_openai_key else "MISSING",
-                "OLLAMA": f"LOCAL ({self._settings.ollama_base_url})",
-            }.get(provider, "UNKNOWN")
+            snap = self._snapshot
+            if snap is None:
+                gem_status = ConnectionStatus.CHECKING
+                gem_model = self._settings.gemini_model or "Not set"
+                oai_status = ConnectionStatus.CHECKING
+                oai_model = self._settings.openai_model or "Not set"
+                oll_status = ConnectionStatus.CHECKING
+                oll_model = self._settings.ollama_model or "Not set"
+                local_models_block = "- Checking local Ollama API..."
+            else:
+                gem_status = snap.gemini.status
+                gem_model = snap.gemini.model or "Not available"
+                oai_status = snap.openai.status
+                oai_model = (
+                    snap.openai.model
+                    if snap.openai.status != ConnectionStatus.NOT_CONFIGURED
+                    else "Not available"
+                )
+                oll_status = snap.ollama.status
+                oll_model = snap.ollama.model or "Not available"
+                if snap.ollama_models:
+                    local_models_block = "\n".join(
+                        f"- {m.name}" for m in snap.ollama_models
+                    )
+                else:
+                    local_models_block = "- None detected"
+
             text = (
-                f"ACTIVE PROVIDER   : {provider}\n"
-                f"ACTIVE MODEL      : {model}\n"
-                f"LINK STATUS       : {key_state}\n"
-                f"SESSION TURNS     : {max(0, len(self._brain.history) - 1)}\n"
-                f"INTEGRITY BAR     : [||||||||||||||||||||] 100%\n"
-                f"SESSION UPTIME    : {hours:02d}:{mins:02d}:{secs:02d}\n"
+                "ZETRO AI CONTROL CENTER\n"
+                "----------------------------------------\n"
+                f"ACTIVE PROVIDER : {self._brain.active_provider_name.upper()}\n"
+                f"ACTIVE MODEL    : {self._brain.active_model_name or 'Not available'}\n"
+                f"SESSION UPTIME  : {hours:02d}:{mins:02d}:{secs:02d}\n\n"
+                "GEMINI\n"
+                f"STATUS: {gem_status}\n"
+                f"MODEL: {gem_model}\n\n"
+                "OPENAI\n"
+                f"STATUS: {oai_status}\n"
+                f"MODEL: {oai_model}\n\n"
+                "OLLAMA\n"
+                f"STATUS: {oll_status}\n"
+                f"MODEL: {oll_model}\n\n"
+                "INSTALLED LOCAL MODELS:\n"
+                f"{local_models_block}\n"
             )
         elif idx == 1:
             mem = self._brain.memory_manager
@@ -720,6 +758,18 @@ class SettingsScreen(QWidget):
         apply_btn.clicked.connect(self._on_apply)
         root.addWidget(apply_btn, alignment=Qt.AlignmentFlag.AlignRight)
         root.addStretch()
+
+    def sync_from_settings(self, settings: Settings) -> None:
+        """Update form fields when provider or model changes from the main bar."""
+        self._settings = settings
+        alias_map = {"cloud": "openai", "local": "ollama"}
+        mode = alias_map.get(settings.provider.lower(), settings.provider.lower())
+        idx = self.provider_combo.findText(mode)
+        if idx >= 0:
+            self.provider_combo.setCurrentIndex(idx)
+        self.gemini_model_input.setText(settings.gemini_model)
+        self.openai_model_input.setText(settings.openai_model)
+        self.ollama_model_input.setText(settings.ollama_model)
 
     def _on_apply(self) -> None:
         new_settings = replace(
