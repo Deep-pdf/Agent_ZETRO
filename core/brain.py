@@ -65,6 +65,15 @@ class ZetroBrain:
         self._logger.info("Switched provider to %s (model: %s)", provider.name, provider.model)
         return f"Switched to {provider.name} provider (model: {provider.model})."
 
+    def update_router(self, router: AIRouter) -> None:
+        """Replace the AI router (e.g. after updating model settings) without losing history."""
+        self._router = router
+        self._logger.info(
+            "Updated AI router (provider=%s, model=%s)",
+            self.active_provider_name,
+            self.active_model_name,
+        )
+
     def clear_history(self) -> None:
         """Reset in-memory session conversation history while keeping the system prompt."""
         self._history.clear()

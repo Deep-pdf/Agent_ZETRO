@@ -16,11 +16,11 @@ This repository currently includes **Phase 1 (Foundation)** and **Phase 2 (Dual 
 - `tools/` — Future desktop (PyAutoGUI), browser (Playwright), file, and coding tools.
 - `memory/` — Local SQLite persistent memory (`sqlite_store.py`, `manager.py`, and `zetro_memory.sqlite3`).
 - `security/` — Future permission checks, path restrictions, and confirmation prompts.
-- `interface/` — Future PySide6 desktop GUI and voice interface.
-- `tests/` — Unit tests (`test_setup.py`, `test_providers.py`, `test_router_brain.py`).
+- `interface/` — PySide6 native desktop GUI (`app.py`, `main_window.py`, `widgets.py`, `settings_dialog.py`, `worker.py`, `theme.py`).
+- `tests/` — Unit tests (`test_setup.py`, `test_providers.py`, `test_router_brain.py`, `test_memory.py`, `test_gui.py`).
 - `logs/` — Application log files (`zetro.log`, ignored by Git).
 - `docs/` — Project documentation (`architecture.md`).
-- `requirements.txt` — Python dependencies (`python-dotenv`, `pytest`, `openai`, `google-genai`).
+- `requirements.txt` — Python dependencies (`python-dotenv`, `pytest`, `openai`, `google-genai`, `PySide6`).
 - `.env.example` — Template for environment variables and API keys.
 - `.gitignore` — Excludes `.env`, virtual environments, caches, and logs from Git.
 
@@ -91,6 +91,20 @@ OLLAMA_MODEL=llama3.2
 
 ```powershell
 python main.py --health-check
+```
+
+### Start Desktop GUI (PySide6)
+
+If you haven't installed `PySide6` yet, install it with:
+
+```powershell
+pip install -r requirements.txt
+```
+
+Launch the ZETRO desktop window:
+
+```powershell
+python main.py --gui
 ```
 
 ### Start Terminal Chat

@@ -32,6 +32,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Override ZETRO_PROVIDER for this session ('gemini', 'openai', or 'ollama').",
     )
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="Launch the PySide6 desktop GUI instead of terminal chat.",
+    )
     return parser.parse_args(argv)
 
 
@@ -222,6 +227,11 @@ def main(argv: list[str] | None = None) -> int:
         report = run_health_check(settings)
         print(report.format_report())
         return 0 if report.is_healthy else 1
+
+    if args.gui:
+        from interface.app import launch_gui
+
+        return launch_gui(settings)
 
     report = run_health_check(settings)
     if not report.is_healthy:
