@@ -11,6 +11,11 @@ class PermissionErrorDetail(PermissionError):
     """Raised when a tool violates ZETRO path or confirmation policies."""
 
 
+def resolve_windows_downloads_dir() -> Path:
+    """Resolve the current user's Windows Downloads directory."""
+    return (Path.home() / "Downloads").resolve()
+
+
 class PermissionManager:
     """Enforces directory allowlisting, symlink/traversal checks, and logging."""
 
@@ -82,7 +87,8 @@ class PermissionManager:
 
         self._logger.warning("Blocked out-of-scope path access: %s", resolved)
         raise PermissionErrorDetail(
-            f"Access denied: '{resolved}' is outside approved directories."
+            f"Access denied: '{resolved}' is outside approved directories. "
+            "Add it to ZETRO_ALLOWED_DIRS in .env to grant access."
         )
 
     def needs_approval(

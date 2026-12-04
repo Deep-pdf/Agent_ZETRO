@@ -8,7 +8,7 @@ import logging
 import threading
 import time
 
-from PySide6.QtCore import QThread, QTimer
+from PySide6.QtCore import Qt, QThread, QTimer, Slot
 from PySide6.QtGui import QCloseEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -705,11 +705,17 @@ class ZetroMainWindow(QMainWindow):
         worker.moveToThread(thread)
 
         thread.started.connect(worker.run)
-        worker.task_updated.connect(lambda tid: self.tasks_screen.refresh(select_task_id=tid))
-        worker.approval_requested.connect(self._on_worker_approval_requested)
-        worker.finished.connect(self._on_worker_finished)
-        worker.error.connect(self._on_worker_error)
-        worker.cancelled.connect(self._on_worker_cancelled)
+        worker.task_updated.connect(
+            self._on_worker_task_updated,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        worker.approval_requested.connect(
+            self._on_worker_approval_requested,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        worker.finished.connect(self._on_worker_finished, Qt.ConnectionType.QueuedConnection)
+        worker.error.connect(self._on_worker_error, Qt.ConnectionType.QueuedConnection)
+        worker.cancelled.connect(self._on_worker_cancelled, Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(thread.quit)
         worker.error.connect(thread.quit)
         worker.cancelled.connect(thread.quit)
@@ -719,6 +725,12 @@ class ZetroMainWindow(QMainWindow):
         self._worker = worker
         thread.start()
 
+    @Slot(str)
+    def _on_worker_task_updated(self, task_id: str) -> None:
+        """Safely refresh TasksScreen on the main GUI thread."""
+        self.tasks_screen.refresh(select_task_id=task_id)
+
+    @Slot(str)
     def _on_worker_cancelled(self, task_id: str) -> None:
         self.terminal_screen.append_system_message(
             f"Task {task_id} cancelled.", is_error=False
@@ -784,6 +796,7 @@ class ZetroMainWindow(QMainWindow):
         self.tasks_screen.refresh(select_task_id=new_rec.id)
         self._execute_query(new_rec.original_request, task_id=new_rec.id)
 
+    @Slot(str)
     def _on_worker_approval_requested(self, task_id: str) -> None:
         self.tasks_screen.refresh(select_task_id=task_id)
         self.terminal_screen.append_system_message(
@@ -810,6 +823,7 @@ class ZetroMainWindow(QMainWindow):
                 )
             self.tasks_screen.refresh(select_task_id=res.task_id)
 
+    @Slot(object)
     def _on_worker_finished(self, response: ProviderResponse) -> None:
         self._play_beep(988, 30)
         self.terminal_screen.set_routing_reason(response.routing_reason)
@@ -1108,6 +1122,7 @@ class ZetroMainWindow(QMainWindow):
         if self._muted:
             self._on_stop_speaking()
 
+    @Slot(str)
     def _on_worker_error(self, error_msg: str) -> None:
         self._play_beep(330, 60)
         self.terminal_screen.append_system_message(error_msg, is_error=True)

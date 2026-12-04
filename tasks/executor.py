@@ -12,7 +12,11 @@ from typing import Any, Callable, Sequence
 from core.router import AIRouter
 from memory.manager import MemoryManager
 from providers.base_provider import ChatMessage, ProviderError, ProviderResponse
-from security.permissions import PermissionErrorDetail, PermissionManager
+from security.permissions import (
+    PermissionErrorDetail,
+    PermissionManager,
+    resolve_windows_downloads_dir,
+)
 from tasks.manager import TaskManager
 from tasks.models import TaskStatus
 from tools.registry import ToolRegistry, ToolResult
@@ -110,8 +114,12 @@ class TaskExecutor:
 
     def _build_planner_system_prompt(self) -> str:
         tools_desc = self._tools.describe_for_prompt()
+        approved = ", ".join(str(d) for d in self._permissions.allowed_dirs)
+        downloads_dir = str(resolve_windows_downloads_dir())
         return (
             "You are ZETRO, a careful Windows 10 desktop AI agent.\n"
+            f"Approved directories: {approved}\n"
+            f"User Downloads directory: {downloads_dir}\n"
             "You have access ONLY to these safe registered tools:\n"
             f"{tools_desc}\n\n"
             "Rules:\n"
@@ -122,6 +130,7 @@ class TaskExecutor:
             '   {"action": "final_answer", "answer": "<your factual response>", "thought": "<short reason>"}\n'
             "4. Never invent tool outputs, file contents, or actions you did not perform.\n"
             "5. Never request shell commands or paths outside approved directories.\n"
+            "6. If a tool fails due to permissions or missing parent directories, report that failure honestly in final_answer.\n"
         )
 
     def _call_provider(
@@ -262,6 +271,27 @@ class TaskExecutor:
             action = str(parsed.get("action", "")).strip().lower()
             if action == "final_answer":
                 answer = str(parsed.get("answer", "")).strip() or ai_resp.content
+                if not actions_performed and warnings:
+                    err_summary = "; ".join(warnings)
+                    self._tasks.fail_task(
+                        task_id,
+                        error_text=err_summary,
+                        provider=last_provider,
+                        model=last_model,
+                        actions_performed=actions_performed,
+                    )
+                    emit_update()
+                    return ExecutionOutcome(
+                        task_id=task_id,
+                        status=TaskStatus.FAILED,
+                        response=ProviderResponse(
+                            content=answer,
+                            model=last_model,
+                            provider=last_provider,
+                            routing_reason=last_reason,
+                        ),
+                        error=err_summary,
+                    )
                 return self._finalize_success(
                     task_id=task_id,
                     request_text=request_text,

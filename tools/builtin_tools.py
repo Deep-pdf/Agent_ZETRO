@@ -117,14 +117,31 @@ def _tool_create_directory(
     path: str,
 ) -> ToolResult:
     target = permission_manager.validate_path(path)
-    existed = target.exists()
-    if existed and not target.is_dir():
-        return ToolResult(success=False, error=f"A file already exists at {target}")
-    target.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        if target.is_dir():
+            return ToolResult(
+                success=False,
+                error=f"Directory already exists: '{target}'. Will not overwrite or rename.",
+            )
+        return ToolResult(success=False, error=f"A file already exists at '{target}'.")
+
+    if not target.parent.is_dir():
+        return ToolResult(
+            success=False,
+            error=f"Parent directory does not exist: '{target.parent}'.",
+        )
+
+    target.mkdir(parents=False, exist_ok=False)
+    if not target.is_dir():
+        return ToolResult(
+            success=False,
+            error=f"Directory creation could not be verified at '{target}'.",
+        )
+
     return ToolResult(
         success=True,
-        output={"path": str(target), "created": not existed},
-        files_changed=(str(target),) if not existed else (),
+        output={"path": str(target), "created": True},
+        files_changed=(str(target),),
     )
 
 
