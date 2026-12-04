@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+from typing import TYPE_CHECKING
+
 import numpy as np
 from PySide6.QtCore import QObject, Signal, Slot
 
@@ -15,31 +18,125 @@ from core.discovery import (
     verify_openai,
 )
 from providers.base_provider import ProviderError
-from voice.stt import LocalSTT, STTError
+from tasks.models import TaskStatus
+from voice.config import VoiceSettings
+from voice.stt import LocalSTT, STTError, TranscriptionResult
 from voice.tts import LocalTTS, TTSError
+
+if TYPE_CHECKING:
+    from tasks.manager import TaskManager
 
 
 class ChatWorker(QObject):
-    """Executes `ZetroBrain.ask()` on a worker thread without blocking the GUI."""
+    """Executes `ZetroBrain.ask()` on a worker thread with optional task tracking."""
 
     finished = Signal(object)
     error = Signal(str)
+    cancelled = Signal(str)
+    task_updated = Signal(str)
 
-    def __init__(self, brain: ZetroBrain, message: str) -> None:
+    def __init__(
+        self,
+        brain: ZetroBrain,
+        message: str,
+        task_manager: TaskManager | None = None,
+        task_id: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         super().__init__()
         self._brain = brain
         self._message = message
+        self._task_manager = task_manager
+        self._task_id = task_id
+        self._cancel_event = cancel_event or threading.Event()
+
+    def _is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
 
     @Slot()
     def run(self) -> None:
-        """Run the AI request and emit either `finished` or `error`."""
+        """Run the AI request and update task lifecycle events."""
+        tm = self._task_manager
+        tid = self._task_id
+        actions: list[str] = []
+
+        if tm is not None and tid is not None:
+            if self._is_cancelled():
+                tm.cancel_task(tid, actions_performed=actions)
+                self.task_updated.emit(tid)
+                self.cancelled.emit(tid)
+                return
+
+            tm.transition(
+                tid,
+                TaskStatus.PLANNING,
+                activity="Analyzing request & routing provider",
+                progress_percent=None,
+                event_message="Planning execution and selecting AI provider",
+            )
+            self.task_updated.emit(tid)
+            actions.append("Analyzed request and selected AI provider")
+
+            if self._is_cancelled():
+                tm.cancel_task(tid, actions_performed=actions)
+                self.task_updated.emit(tid)
+                self.cancelled.emit(tid)
+                return
+
+            tm.transition(
+                tid,
+                TaskStatus.RUNNING,
+                activity=f"Executing via {self._brain.active_provider_name.upper()}",
+                progress_percent=None,
+                event_message="Executing query through ZetroBrain",
+            )
+            self.task_updated.emit(tid)
+
         try:
             response = self._brain.ask(self._message)
+            actions.append(f"Generated response via {response.provider} ({response.model})")
+            if self._brain.memory_manager is not None:
+                actions.append("Persisted conversation turn to local SQLite memory")
+
+            if tm is not None and tid is not None:
+                if self._is_cancelled():
+                    tm.cancel_task(tid, actions_performed=actions)
+                    self.task_updated.emit(tid)
+                    self.cancelled.emit(tid)
+                    return
+                tm.complete_task(
+                    tid,
+                    result_text=response.content,
+                    provider=response.provider,
+                    model=response.model,
+                    actions_performed=actions,
+                )
+                self.task_updated.emit(tid)
+
             self.finished.emit(response)
         except ProviderError as exc:
+            if tm is not None and tid is not None:
+                tm.fail_task(
+                    tid,
+                    error_text=str(exc),
+                    provider=self._brain.active_provider_name,
+                    model=self._brain.active_model_name,
+                    actions_performed=actions,
+                )
+                self.task_updated.emit(tid)
             self.error.emit(str(exc))
         except Exception as exc:
-            self.error.emit(f"Unexpected error: {type(exc).__name__}")
+            err_msg = f"Unexpected error: {type(exc).__name__}"
+            if tm is not None and tid is not None:
+                tm.fail_task(
+                    tid,
+                    error_text=err_msg,
+                    provider=self._brain.active_provider_name,
+                    model=self._brain.active_model_name,
+                    actions_performed=actions,
+                )
+                self.task_updated.emit(tid)
+            self.error.emit(err_msg)
 
 
 class DiscoveryWorker(QObject):
@@ -98,23 +195,40 @@ class DiscoveryWorker(QObject):
 
 
 class TranscriptionWorker(QObject):
-    """Runs local Faster-Whisper transcription on a worker thread."""
+    """Runs the shared local STT + context + correction pipeline on a worker thread."""
 
-    finished = Signal(str)
+    finished = Signal(object)  # Emits TranscriptionResult
     error = Signal(str)
 
-    def __init__(self, stt: LocalSTT, audio: np.ndarray, language: str = "en") -> None:
+    def __init__(
+        self,
+        stt: LocalSTT,
+        audio: np.ndarray,
+        voice_settings: VoiceSettings | None = None,
+        recent_turns: tuple[str, ...] = (),
+    ) -> None:
         super().__init__()
         self._stt = stt
         self._audio = audio
-        self._language = language
+        self._voice = voice_settings if voice_settings is not None else VoiceSettings()
+        self._recent_turns = recent_turns
 
     @Slot()
     def run(self) -> None:
-        """Transcribe captured audio and emit text or error."""
+        """Execute shared STT pipeline and emit TranscriptionResult or error."""
         try:
-            text = self._stt.transcribe(self._audio, language=self._language)
-            self.finished.emit(text)
+            result: TranscriptionResult = self._stt.transcribe_with_pipeline(
+                self._audio,
+                language=self._voice.stt_language,
+                performance_mode=self._voice.performance_mode,
+                noise_suppression=self._voice.noise_suppression_enabled,
+                context_correction=self._voice.context_correction_enabled,
+                confidence_threshold=self._voice.confidence_threshold,
+                custom_vocabulary=self._voice.custom_vocabulary,
+                recent_turns=self._recent_turns,
+                use_vad=True,
+            )
+            self.finished.emit(result)
         except STTError as exc:
             self.error.emit(str(exc))
         except Exception as exc:

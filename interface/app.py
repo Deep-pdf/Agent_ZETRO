@@ -17,6 +17,7 @@ from interface.main_window import ZetroMainWindow
 from interface.theme import ThemeConfig, build_stylesheet
 from memory.manager import MemoryManager
 from providers.base_provider import ProviderError
+from tasks.manager import TaskManager
 
 
 def launch_gui(settings: Settings | None = None) -> int:
@@ -58,12 +59,22 @@ def launch_gui(settings: Settings | None = None) -> int:
         QMessageBox.critical(None, "ZETRO CONFIGURATION FAULT", str(exc))
         return 1
 
+    task_manager: TaskManager | None = None
+    try:
+        task_manager = TaskManager(db_path=active_settings.db_path)
+    except Exception as exc:
+        logging.getLogger("zetro.gui").warning(
+            "Could not initialize TaskManager (%s); continuing without task center.",
+            type(exc).__name__,
+        )
+
     voice_settings = load_voice_preferences()
     window = ZetroMainWindow(
         settings=active_settings,
         brain=brain,
         theme=theme,
         voice_settings=voice_settings,
+        task_manager=task_manager,
     )
     window.show()
     logger.info(

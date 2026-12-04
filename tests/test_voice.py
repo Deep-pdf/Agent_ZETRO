@@ -119,9 +119,9 @@ def test_local_stt_english_and_empty_or_silent_audio() -> None:
     assert mock_model.transcribe.call_count == 0
 
     # Speech-level audio invokes local Whisper with language='en'
-    loud_audio = np.ones(8000, dtype=np.float32) * 0.1
+    loud_audio = (np.sin(2 * np.pi * 300 * np.arange(8000) / 16000) * 0.1).astype(np.float32)
     result = stt.transcribe(loud_audio, language="en")
-    assert result == "Hello Zetro open status"
+    assert result == "Hello ZETRO open status"
     mock_model.transcribe.assert_called_once()
 
 
@@ -138,8 +138,9 @@ def test_local_stt_falls_back_to_cpu_on_cuda_runtime_error() -> None:
     )
 
     stt = LocalSTT(model_size="base.en", model_instance=cuda_model)
+    loud_audio = (np.sin(2 * np.pi * 300 * np.arange(8000) / 16000) * 0.1).astype(np.float32)
     with patch.object(stt, "_load_cpu_model", return_value=cpu_model) as mock_cpu_load:
-        result = stt.transcribe(np.ones(8000, dtype=np.float32) * 0.1, language="en")
+        result = stt.transcribe(loud_audio, language="en")
 
     assert result == "CPU fallback works"
     mock_cpu_load.assert_called_once()

@@ -80,6 +80,113 @@ def _resample_to_16k(audio: np.ndarray, orig_rate: int) -> np.ndarray:
     return np.interp(new_idx, old_idx, audio).astype(np.float32)
 
 
+@dataclass(frozen=True)
+class PreprocessedAudio:
+    """Preprocessed 16 kHz mono float32 audio with quality telemetry."""
+
+    audio: np.ndarray
+    duration_s: float
+    peak: float
+    rms: float
+    clipped: bool
+    clipping_ratio: float
+
+
+class AudioPreprocessor:
+    """Lightweight, non-destructive audio preprocessing before Whisper."""
+
+    @staticmethod
+    def _gentle_highpass(audio: np.ndarray, alpha: float = 0.96) -> np.ndarray:
+        """Remove low-frequency DC/fan rumble without damaging speech frequencies."""
+        if audio.size < 2:
+            return audio
+        out = np.empty_like(audio)
+        out[0] = audio[0]
+        # Simple 1st-order high-pass filter
+        prev_x = audio[0]
+        prev_y = audio[0]
+        for i in range(1, audio.size):
+            cur_x = audio[i]
+            cur_y = cur_x - prev_x + alpha * prev_y
+            out[i] = cur_y
+            prev_x = cur_x
+            prev_y = cur_y
+        return out
+
+    @classmethod
+    def process(
+        cls,
+        audio: np.ndarray,
+        orig_samplerate: int = SAMPLE_RATE,
+        noise_suppression: bool = True,
+    ) -> PreprocessedAudio:
+        """Convert to mono 16kHz, detect clipping, optionally suppress rumble, normalize."""
+        if audio.size == 0:
+            return PreprocessedAudio(
+                audio=np.array([], dtype=np.float32),
+                duration_s=0.0,
+                peak=0.0,
+                rms=0.0,
+                clipped=False,
+                clipping_ratio=0.0,
+            )
+
+        # Ensure 1D mono float32
+        mono = audio.mean(axis=1) if audio.ndim > 1 else audio
+        mono = mono.astype(np.float32, copy=False)
+        mono = _resample_to_16k(mono, orig_samplerate)
+
+        # Clipping detection before normalization
+        clipped_samples = int(np.sum(np.abs(mono) >= 0.99))
+        clipping_ratio = clipped_samples / float(mono.size)
+        clipped = clipping_ratio >= 0.005
+
+        # Remove DC offset
+        mono = mono - float(np.mean(mono))
+
+        # Gentle rumble/noise suppression
+        if noise_suppression:
+            mono = cls._gentle_highpass(mono)
+
+        peak = float(np.max(np.abs(mono)))
+        rms = float(np.sqrt(np.mean(np.square(mono))))
+
+        # Normalize only if real signal is present (never amplify pure silence)
+        if 0.005 < peak < 0.7:
+            mono = (mono * (0.7 / peak)).astype(np.float32)
+            peak = 0.7
+            rms = float(np.sqrt(np.mean(np.square(mono))))
+
+        return PreprocessedAudio(
+            audio=mono,
+            duration_s=mono.size / float(SAMPLE_RATE),
+            peak=peak,
+            rms=rms,
+            clipped=clipped,
+            clipping_ratio=clipping_ratio,
+        )
+
+
+def test_microphone_quality(
+    device_name: str = "",
+    duration_s: float = 1.2,
+) -> dict[str, object]:
+    """Capture a short sample to evaluate microphone noise floor and clipping."""
+    recorder = AudioRecorder()
+    recorder.start(device_name=device_name)
+    time.sleep(max(0.4, duration_s))
+    audio = recorder.stop()
+    prep = AudioPreprocessor.process(audio, noise_suppression=False)
+    recommended = max(0.005, min(0.040, round(prep.rms * 2.8, 3)))
+    return {
+        "duration_s": round(prep.duration_s, 2),
+        "rms": round(prep.rms, 5),
+        "peak": round(prep.peak, 4),
+        "clipped": prep.clipped,
+        "recommended_sensitivity": recommended,
+    }
+
+
 class AudioRecorder:
     """Captures mono float32 audio into memory with adaptive VAD & silence tracking."""
 
@@ -116,6 +223,11 @@ class AudioRecorder:
     def has_speech(self) -> bool:
         """Return True if voice activity exceeded the threshold during capture."""
         return self._speech_detected
+
+    def set_speech_threshold(self, threshold: float) -> None:
+        """Update base speech RMS sensitivity threshold."""
+        self._base_threshold = max(0.002, min(0.050, float(threshold)))
+        self._active_threshold = self._base_threshold
 
     def recording_duration(self) -> float:
         """Return elapsed seconds since recording started."""

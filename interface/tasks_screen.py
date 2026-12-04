@@ -1,0 +1,387 @@
+"""Fallout-inspired Task Control Center screen for ZETRO."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QProgressBar,
+    QPushButton,
+    QSplitter,
+    QStackedWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from tasks.manager import TaskManager
+from tasks.models import TaskRecord, TaskStatus
+
+
+class TasksScreen(QWidget):
+    """Mission-control dashboard for persistent tasks, live execution, and reports."""
+
+    create_task_requested = Signal(str)
+    pause_requested = Signal(str)
+    resume_requested = Signal(str)
+    cancel_requested = Signal(str)
+    retry_requested = Signal(str)
+    approval_decided = Signal(int, bool)
+    status_notice = Signal(str)
+
+    _FILTERS: tuple[str, ...] = (
+        "ALL",
+        "ACTIVE",
+        "QUEUED",
+        "COMPLETED",
+        "FAILED",
+        "CANCELLED",
+        "ARCHIVED",
+    )
+
+    def __init__(self, task_manager: TaskManager | None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._manager = task_manager
+        self._selected_task_id: str | None = None
+        self._build_ui()
+        self.refresh()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(8)
+
+        # Header + Overview counters
+        header_frame = QFrame()
+        header_frame.setObjectName("PipPanel")
+        header_layout = QHBoxLayout(header_frame)
+        header_layout.setContentsMargins(12, 8, 12, 8)
+        header_layout.setSpacing(12)
+
+        title = QLabel("TASK CONTROL CENTER // ZTRO-01")
+        title.setObjectName("SectionBracket")
+        header_layout.addWidget(title)
+        header_layout.addStretch()
+
+        self.overview_label = QLabel(
+            "TOTAL: 0  |  ACTIVE: 0  |  QUEUED: 0  |  COMPLETED: 0  |  FAILED: 0"
+        )
+        self.overview_label.setObjectName("PromptLabel")
+        header_layout.addWidget(self.overview_label)
+        root.addWidget(header_frame)
+
+        # Manual creation + Filter + Clear Completed bar
+        ctrl_frame = QFrame()
+        ctrl_frame.setObjectName("PipPanel")
+        ctrl_layout = QHBoxLayout(ctrl_frame)
+        ctrl_layout.setContentsMargins(10, 6, 10, 6)
+        ctrl_layout.setSpacing(8)
+
+        ctrl_layout.addWidget(QLabel("NEW TASK >"))
+        self.new_task_input = QLineEdit()
+        self.new_task_input.setPlaceholderText("Enter an actionable task to queue & execute...")
+        self.new_task_input.returnPressed.connect(self._on_create_clicked)
+        ctrl_layout.addWidget(self.new_task_input, stretch=1)
+
+        self.create_button = QPushButton("[ CREATE TASK ]")
+        self.create_button.clicked.connect(self._on_create_clicked)
+        ctrl_layout.addWidget(self.create_button)
+
+        ctrl_layout.addWidget(QLabel("FILTER:"))
+        self.filter_combo = QComboBox()
+        self.filter_combo.addItems(list(self._FILTERS))
+        self.filter_combo.currentTextChanged.connect(lambda _t: self.refresh())
+        ctrl_layout.addWidget(self.filter_combo)
+
+        self.clear_completed_button = QPushButton("[ CLEAR COMPLETED ]")
+        self.clear_completed_button.clicked.connect(self._on_clear_completed)
+        ctrl_layout.addWidget(self.clear_completed_button)
+        root.addWidget(ctrl_frame)
+
+        # Main two-column split: Task List (left) + Details & Live Execution (right)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        self.task_list = QListWidget()
+        self.task_list.currentRowChanged.connect(self._on_selection_changed)
+        splitter.addWidget(self.task_list)
+
+        detail_panel = QFrame()
+        detail_panel.setObjectName("PipPanel")
+        detail_layout = QVBoxLayout(detail_panel)
+        detail_layout.setContentsMargins(12, 10, 12, 10)
+        detail_layout.setSpacing(8)
+
+        self.detail_header = QLabel("SELECT A TASK RECORD")
+        self.detail_header.setObjectName("SectionBracket")
+        detail_layout.addWidget(self.detail_header)
+
+        self.detail_meta = QLabel("STATUS: ---  |  PROVIDER: ---  |  ACTIVITY: ---")
+        self.detail_meta.setObjectName("HeaderSubtitle")
+        self.detail_meta.setWordWrap(True)
+        detail_layout.addWidget(self.detail_meta)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(True)
+        detail_layout.addWidget(self.progress_bar)
+
+        # Task action controls
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.pause_button = QPushButton("[ PAUSE ]")
+        self.pause_button.clicked.connect(self._on_pause_clicked)
+        self.resume_button = QPushButton("[ RESUME ]")
+        self.resume_button.clicked.connect(self._on_resume_clicked)
+        self.cancel_button = QPushButton("[ CANCEL ]")
+        self.cancel_button.setObjectName("DangerButton")
+        self.cancel_button.clicked.connect(self._on_cancel_clicked)
+        self.retry_button = QPushButton("[ RETRY ]")
+        self.retry_button.clicked.connect(self._on_retry_clicked)
+        self.copy_report_button = QPushButton("[ COPY REPORT ]")
+        self.copy_report_button.clicked.connect(self._on_copy_report)
+
+        for btn in (
+            self.pause_button,
+            self.resume_button,
+            self.cancel_button,
+            self.retry_button,
+            self.copy_report_button,
+        ):
+            btn_row.addWidget(btn)
+        btn_row.addStretch()
+        detail_layout.addLayout(btn_row)
+
+        # Permission approval bar (shown when WAITING FOR APPROVAL)
+        self.approval_frame = QFrame()
+        self.approval_frame.setObjectName("PipSubPanel")
+        app_layout = QHBoxLayout(self.approval_frame)
+        app_layout.setContentsMargins(8, 6, 8, 6)
+        self.approval_label = QLabel("APPROVAL REQUIRED")
+        self.approval_label.setObjectName("StatusWarn")
+        app_layout.addWidget(self.approval_label, stretch=1)
+        self.approve_button = QPushButton("[ APPROVE ]")
+        self.approve_button.clicked.connect(lambda: self._on_approval(True))
+        self.deny_button = QPushButton("[ DENY ]")
+        self.deny_button.setObjectName("DangerButton")
+        self.deny_button.clicked.connect(lambda: self._on_approval(False))
+        app_layout.addWidget(self.approve_button)
+        app_layout.addWidget(self.deny_button)
+        self.approval_frame.setVisible(False)
+        detail_layout.addWidget(self.approval_frame)
+
+        # Sub-view switcher: Timeline/Execution vs Final Report
+        sub_nav = QHBoxLayout()
+        sub_nav.setSpacing(6)
+        self.timeline_tab_btn = QPushButton("[ LIVE TIMELINE ]")
+        self.timeline_tab_btn.clicked.connect(lambda: self.sub_stack.setCurrentIndex(0))
+        self.report_tab_btn = QPushButton("[ FINAL REPORT ]")
+        self.report_tab_btn.clicked.connect(lambda: self.sub_stack.setCurrentIndex(1))
+        sub_nav.addWidget(self.timeline_tab_btn)
+        sub_nav.addWidget(self.report_tab_btn)
+        sub_nav.addStretch()
+        detail_layout.addLayout(sub_nav)
+
+        self.sub_stack = QStackedWidget()
+        self.timeline_view = QTextEdit()
+        self.timeline_view.setReadOnly(True)
+        self.timeline_view.setFrameShape(QFrame.Shape.NoFrame)
+
+        self.report_view = QTextEdit()
+        self.report_view.setReadOnly(True)
+        self.report_view.setFrameShape(QFrame.Shape.NoFrame)
+
+        self.sub_stack.addWidget(self.timeline_view)
+        self.sub_stack.addWidget(self.report_view)
+        detail_layout.addWidget(self.sub_stack, stretch=1)
+
+        splitter.addWidget(detail_panel)
+        splitter.setSizes([360, 620])
+        root.addWidget(splitter, stretch=1)
+
+    def _on_create_clicked(self) -> None:
+        text = self.new_task_input.text().strip()
+        if not text:
+            return
+        self.new_task_input.clear()
+        self.create_task_requested.emit(text)
+
+    def _on_clear_completed(self) -> None:
+        if self._manager is None:
+            return
+        count = self._manager.clear_completed_from_active()
+        self.refresh()
+        self.status_notice.emit(f"ARCHIVED {count} COMPLETED/CANCELLED TASK(S)")
+
+    def _on_pause_clicked(self) -> None:
+        if self._selected_task_id:
+            self.pause_requested.emit(self._selected_task_id)
+
+    def _on_resume_clicked(self) -> None:
+        if self._selected_task_id:
+            self.resume_requested.emit(self._selected_task_id)
+
+    def _on_cancel_clicked(self) -> None:
+        if self._selected_task_id:
+            self.cancel_requested.emit(self._selected_task_id)
+
+    def _on_retry_clicked(self) -> None:
+        if self._selected_task_id:
+            self.retry_requested.emit(self._selected_task_id)
+
+    def _on_approval(self, approved: bool) -> None:
+        if self._manager is None or not self._selected_task_id:
+            return
+        pending = [
+            a for a in self._manager.list_approvals(self._selected_task_id)
+            if a.decision == "PENDING"
+        ]
+        if pending:
+            self.approval_decided.emit(pending[0].id, approved)
+
+    def _on_copy_report(self) -> None:
+        text = self.report_view.toPlainText().strip()
+        if not text:
+            return
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(text)
+            self.status_notice.emit("COPIED TASK REPORT TO CLIPBOARD")
+
+    def refresh(self, select_task_id: str | None = None) -> None:
+        """Reload overview counts, task list, and selected task details."""
+        if select_task_id is not None:
+            self._selected_task_id = select_task_id
+
+        if self._manager is None:
+            return
+
+        counts = self._manager.get_overview_counts()
+        self.overview_label.setText(
+            f"TOTAL: {counts['total']}  |  ACTIVE: {counts['active']}  |  "
+            f"QUEUED: {counts['queued']}  |  COMPLETED: {counts['completed']}  |  "
+            f"FAILED: {counts['failed']}"
+        )
+
+        filt = self.filter_combo.currentText()
+        tasks = self._manager.list_tasks(status_filter=filt)
+
+        self.task_list.blockSignals(True)
+        self.task_list.clear()
+        target_row = -1
+        for idx, t in enumerate(tasks):
+            prog = f"{t.progress_percent}%" if t.progress_percent is not None else "INDET"
+            prov = t.provider.upper() if t.provider else "AUTO"
+            label = (
+                f"[{t.status}] {t.title}\n"
+                f"  {t.id} | {prov} | {prog} | {t.created_at} | {t.current_activity}"
+            )
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, t.id)
+            self.task_list.addItem(item)
+            if t.id == self._selected_task_id:
+                target_row = idx
+
+        if target_row >= 0:
+            self.task_list.setCurrentRow(target_row)
+        elif self.task_list.count() > 0:
+            self.task_list.setCurrentRow(0)
+            self._selected_task_id = self.task_list.item(0).data(Qt.ItemDataRole.UserRole)
+        else:
+            self._selected_task_id = None
+        self.task_list.blockSignals(False)
+
+        self._render_selected_task()
+
+    def _on_selection_changed(self, row: int) -> None:
+        item = self.task_list.item(row)
+        self._selected_task_id = item.data(Qt.ItemDataRole.UserRole) if item else None
+        self._render_selected_task()
+
+    def _render_selected_task(self) -> None:
+        if self._manager is None or not self._selected_task_id:
+            self.detail_header.setText("NO TASK SELECTED")
+            self.detail_meta.setText("STATUS: ---  |  PROVIDER: ---  |  ACTIVITY: ---")
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(0)
+            self.timeline_view.setPlainText("No task selected.")
+            self.report_view.setPlainText("No report available.")
+            self.approval_frame.setVisible(False)
+            for btn in (
+                self.pause_button,
+                self.resume_button,
+                self.cancel_button,
+                self.retry_button,
+                self.copy_report_button,
+            ):
+                btn.setEnabled(False)
+            return
+
+        task = self._manager.get_task(self._selected_task_id)
+        if task is None:
+            return
+
+        self.detail_header.setText(f"{task.id} // {task.title}")
+        self.detail_meta.setText(
+            f"STATUS: {task.status}  |  PROVIDER: {task.provider or 'N/A'} "
+            f"({task.model or 'N/A'})  |  ACTIVITY: {task.current_activity}"
+        )
+
+        if task.progress_percent is None and task.status in TaskStatus.ACTIVE_SET:
+            self.progress_bar.setRange(0, 0)  # Indeterminate: never fabricate percentages
+        elif task.progress_percent is not None:
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(task.progress_percent)
+        else:
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(0)
+
+        # Button enable states
+        is_active = task.status in TaskStatus.ACTIVE_SET
+        self.pause_button.setEnabled(task.status in (TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.PLANNING))
+        self.resume_button.setEnabled(task.status == TaskStatus.PAUSED)
+        self.cancel_button.setEnabled(is_active)
+        self.retry_button.setEnabled(
+            task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.INTERRUPTED)
+        )
+        self.copy_report_button.setEnabled(bool(task.final_report))
+
+        # Approvals
+        approvals = self._manager.list_approvals(task.id)
+        pending_approvals = [a for a in approvals if a.decision == "PENDING"]
+        if pending_approvals:
+            a = pending_approvals[0]
+            self.approval_label.setText(f"APPROVAL REQUIRED: {a.action_name} ({a.action_detail})")
+            self.approval_frame.setVisible(True)
+        else:
+            self.approval_frame.setVisible(False)
+
+        # Timeline & Live Execution view
+        events = self._manager.list_events(task.id)
+        timeline_lines = [
+            f"DESCRIPTION:\n{task.description}\n",
+            f"CREATED: {task.created_at} | STARTED: {task.started_at or 'N/A'} | COMPLETED: {task.completed_at or 'N/A'}\n",
+            "EXECUTION TIMELINE:",
+            "-" * 40,
+        ]
+        for ev in events:
+            st = f"[{ev.status}] " if ev.status else ""
+            timeline_lines.append(f"{ev.created_at} | {ev.event_type:10s} | {st}{ev.message}")
+        if task.error_details:
+            timeline_lines.append(f"\nERROR DETAILS:\n{task.error_details}")
+        self.timeline_view.setPlainText("\n".join(timeline_lines))
+
+        # Final Report view
+        if task.final_report:
+            self.report_view.setPlainText(task.final_report)
+        else:
+            self.report_view.setPlainText(
+                f"Task {task.id} is currently {task.status}.\nFinal report will be generated when execution finishes."
+            )

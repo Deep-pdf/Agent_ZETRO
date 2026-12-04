@@ -83,13 +83,14 @@ def test_main_window_chassis_and_navigation(qapp: QApplication, tmp_path: Path) 
     assert [b.text() for b in window.nav_buttons] == [
         "[ STATUS ]",
         "[ TERMINAL ]",
+        "[ TASKS ]",
         "[ MEMORY ]",
         "[ MODULES ]",
         "[ SETTINGS ]",
     ]
     assert window.stack.currentIndex() == 1  # Starts on [ TERMINAL ]
 
-    for idx in range(5):
+    for idx in range(6):
         window.switch_tab(idx)
         assert window.stack.currentIndex() == idx
 
@@ -131,7 +132,7 @@ def test_status_and_modules_screens(qapp: QApplication, tmp_path: Path) -> None:
     window.status_screen.category_list.setCurrentRow(1)
     assert "SQLITE3" in window.status_screen.detail_body.toPlainText()
 
-    window.switch_tab(3)
+    window.switch_tab(4)
     assert window.modules_screen.module_list.count() >= 5
     assert "GEMINI_CLOUD_LINK" in window.modules_screen.module_detail.toPlainText()
     window.close()

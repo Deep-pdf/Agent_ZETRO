@@ -285,4 +285,17 @@ QScrollBar::handle:vertical:hover {{
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
     height: 0px;
 }}
+
+QProgressBar {{
+    background-color: {p.bg};
+    color: {highlight};
+    border: 1px solid {muted};
+    border-radius: 0px;
+    text-align: center;
+    height: 16px;
+}}
+
+QProgressBar::chunk {{
+    background-color: {primary};
+}}
 """

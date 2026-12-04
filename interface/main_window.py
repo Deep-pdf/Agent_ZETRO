@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime
 import logging
+import threading
 import time
 
 from PySide6.QtCore import QThread, QTimer
@@ -39,12 +40,15 @@ from interface.screens import (
     StatusScreen,
     TerminalScreen,
 )
+from interface.tasks_screen import TasksScreen
 from interface.theme import ThemeConfig, build_stylesheet
 from interface.worker import ChatWorker, DiscoveryWorker, TTSWorker, TranscriptionWorker
 from providers.base_provider import ProviderError, ProviderResponse
+from tasks.manager import TaskManager, is_actionable_task
+from tasks.models import TaskStatus
 from voice.audio import AudioError, AudioRecorder
 from voice.config import VoiceSettings
-from voice.stt import LocalSTT
+from voice.stt import LocalSTT, TranscriptionResult
 from voice.tts import LocalTTS
 
 
@@ -54,6 +58,7 @@ class ZetroMainWindow(QMainWindow):
     TAB_NAMES: tuple[str, ...] = (
         "STATUS",
         "TERMINAL",
+        "TASKS",
         "MEMORY",
         "MODULES",
         "SETTINGS",
@@ -75,6 +80,7 @@ class ZetroMainWindow(QMainWindow):
         brain: ZetroBrain,
         theme: ThemeConfig | None = None,
         voice_settings: VoiceSettings | None = None,
+        task_manager: TaskManager | None = None,
         stt: LocalSTT | None = None,
         tts: LocalTTS | None = None,
         recorder: AudioRecorder | None = None,
@@ -87,15 +93,20 @@ class ZetroMainWindow(QMainWindow):
         self._brain = brain
         self._theme = theme if theme is not None else ThemeConfig()
         self._voice = voice_settings if voice_settings is not None else VoiceSettings()
+        self._task_manager = task_manager
+        self._active_task_id: str | None = None
+        self._active_cancel_event: threading.Event | None = None
         self._stt = stt if stt is not None else LocalSTT(model_size=self._voice.stt_model)
         self._tts = tts if tts is not None else LocalTTS()
         self._recorder = (
             recorder
             if recorder is not None
-            else AudioRecorder()
+            else AudioRecorder(speech_threshold=self._voice.input_sensitivity)
         )
         self._muted = False
         self._last_spoken_response_id: int | None = None
+        self._last_submitted_transcript: str = ""
+        self._last_submitted_time: float = 0.0
 
         self._start_time = time.monotonic()
         self._logger = logging.getLogger("zetro.gui")
@@ -119,6 +130,9 @@ class ZetroMainWindow(QMainWindow):
         self._apply_theme(self._theme)
         self._populate_provider_and_model_controls()
         self._sync_status_displays()
+        self.terminal_screen.set_stt_telemetry(
+            f"STT: {self._stt.model_size} | {self._stt.backend_label}"
+        )
         self.switch_tab(1)  # Start on [ TERMINAL ]
 
         self._clock_timer = QTimer(self)
@@ -224,24 +238,37 @@ class ZetroMainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.status_screen = StatusScreen(self._settings, self._brain, self._start_time)
         self.terminal_screen = TerminalScreen(self._theme)
+        self.tasks_screen = TasksScreen(self._task_manager)
         self.memory_screen = MemoryScreen(self._brain.memory_manager)
         self.modules_screen = ModulesScreen()
         self.settings_screen = SettingsScreen(self._settings, self._theme, self._voice)
 
-        self.terminal_screen.send_requested.connect(self._on_send_message)
+        self.terminal_screen.send_requested.connect(
+            lambda txt: self._on_send_message(txt, source="text")
+        )
         self.terminal_screen.clear_requested.connect(self._on_clear_terminal)
         self.terminal_screen.ptt_clicked.connect(self._on_ptt_clicked)
         self.terminal_screen.continuous_toggled.connect(self._on_continuous_toggled)
         self.terminal_screen.stop_speaking_clicked.connect(self._on_stop_speaking)
         self.terminal_screen.mute_toggled.connect(self._on_mute_toggled)
+        self.tasks_screen.create_task_requested.connect(self._on_manual_task_create)
+        self.tasks_screen.pause_requested.connect(self._on_task_pause)
+        self.tasks_screen.resume_requested.connect(self._on_task_resume)
+        self.tasks_screen.cancel_requested.connect(self._on_task_cancel)
+        self.tasks_screen.retry_requested.connect(self._on_task_retry)
+        self.tasks_screen.approval_decided.connect(self._on_task_approval_decided)
+        self.tasks_screen.status_notice.connect(
+            lambda msg: self.footer_center.setText(f"STATUS: {msg}")
+        )
         self.memory_screen.status_message.connect(self._on_status_notice)
         self.settings_screen.settings_applied.connect(self._on_settings_applied)
 
         self.stack.addWidget(self.status_screen)    # 0
         self.stack.addWidget(self.terminal_screen)  # 1
-        self.stack.addWidget(self.memory_screen)    # 2
-        self.stack.addWidget(self.modules_screen)   # 3
-        self.stack.addWidget(self.settings_screen)  # 4
+        self.stack.addWidget(self.tasks_screen)     # 2
+        self.stack.addWidget(self.memory_screen)    # 3
+        self.stack.addWidget(self.modules_screen)   # 4
+        self.stack.addWidget(self.settings_screen)  # 5
         root.addWidget(self.stack, stretch=1)
 
         # 5. Bottom Pip-Boy Status Footer
@@ -286,6 +313,8 @@ class ZetroMainWindow(QMainWindow):
         if index == 0:
             self.status_screen.refresh(self._settings, self._snapshot)
         elif index == 2:
+            self.tasks_screen.refresh()
+        elif index == 3:
             self.memory_screen.refresh()
 
         self._play_beep(880, 22)
@@ -564,8 +593,12 @@ class ZetroMainWindow(QMainWindow):
         old_stt_model = self._voice.stt_model
         self._voice = new_voice
         save_voice_preferences(new_voice)
+        self._recorder.set_speech_threshold(new_voice.input_sensitivity)
         if new_voice.stt_model != old_stt_model:
             self._stt = LocalSTT(model_size=new_voice.stt_model)
+            self.terminal_screen.set_stt_telemetry(
+                f"STT: {self._stt.model_size} | {self._stt.backend_label}"
+            )
         if not new_voice.tts_enabled:
             self._on_stop_speaking()
         if not new_voice.voice_enabled and self._voice.continuous_listening_enabled:
@@ -595,7 +628,30 @@ class ZetroMainWindow(QMainWindow):
         self.terminal_screen.clear_terminal()
         self.footer_center.setText("STATUS: TERMINAL BUFFER CLEARED")
 
-    def _on_send_message(self, text: str) -> None:
+    def _on_send_message(self, text: str, source: str = "text") -> None:
+        if self._thread is not None:
+            return
+
+        task_id: str | None = None
+        if self._task_manager is not None and is_actionable_task(text):
+            record, created = self._task_manager.create_task(
+                request=text,
+                source=source,
+                provider=self._brain.active_provider_name,
+                model=self._brain.active_model_name,
+            )
+            task_id = record.id
+            self.tasks_screen.refresh(select_task_id=task_id)
+            if not created:
+                self.terminal_screen.append_system_message(
+                    f"Duplicate active task {record.id} already queued/running.",
+                    is_error=False,
+                )
+                return
+
+        self._execute_query(text, task_id=task_id)
+
+    def _execute_query(self, text: str, task_id: str | None = None) -> None:
         if self._thread is not None:
             return
 
@@ -608,20 +664,114 @@ class ZetroMainWindow(QMainWindow):
             f"STATUS: QUERYING {self._brain.active_provider_name.upper()}..."
         )
 
+        cancel_event = threading.Event()
+        self._active_task_id = task_id
+        self._active_cancel_event = cancel_event
+
         thread = QThread(self)
-        worker = ChatWorker(self._brain, text)
+        worker = ChatWorker(
+            self._brain,
+            text,
+            task_manager=self._task_manager,
+            task_id=task_id,
+            cancel_event=cancel_event,
+        )
         worker.moveToThread(thread)
 
         thread.started.connect(worker.run)
+        worker.task_updated.connect(lambda tid: self.tasks_screen.refresh(select_task_id=tid))
         worker.finished.connect(self._on_worker_finished)
         worker.error.connect(self._on_worker_error)
+        worker.cancelled.connect(self._on_worker_cancelled)
         worker.finished.connect(thread.quit)
         worker.error.connect(thread.quit)
+        worker.cancelled.connect(thread.quit)
         thread.finished.connect(self._cleanup_worker)
 
         self._thread = thread
         self._worker = worker
         thread.start()
+
+    def _on_worker_cancelled(self, task_id: str) -> None:
+        self.terminal_screen.append_system_message(
+            f"Task {task_id} cancelled.", is_error=False
+        )
+        self.footer_center.setText(f"STATUS: TASK {task_id} CANCELLED")
+        self.tasks_screen.refresh(select_task_id=task_id)
+
+    def _on_manual_task_create(self, text: str) -> None:
+        if self._task_manager is None:
+            return
+        record, created = self._task_manager.create_task(
+            request=text,
+            source="manual",
+            provider=self._brain.active_provider_name,
+            model=self._brain.active_model_name,
+        )
+        self.tasks_screen.refresh(select_task_id=record.id)
+        if created and self._thread is None:
+            self._execute_query(record.original_request, task_id=record.id)
+
+    def _on_task_pause(self, task_id: str) -> None:
+        if self._task_manager is None:
+            return
+        task = self._task_manager.get_task(task_id)
+        if task and task.status in (TaskStatus.QUEUED, TaskStatus.PLANNING, TaskStatus.RUNNING):
+            self._task_manager.pause_task(task_id)
+            self.tasks_screen.refresh(select_task_id=task_id)
+
+    def _on_task_resume(self, task_id: str) -> None:
+        if self._task_manager is None:
+            return
+        task = self._task_manager.get_task(task_id)
+        if task and task.status == TaskStatus.PAUSED:
+            self._task_manager.resume_task(task_id)
+            self.tasks_screen.refresh(select_task_id=task_id)
+            if self._thread is None:
+                self._execute_query(task.original_request, task_id=task.id)
+
+    def _on_task_cancel(self, task_id: str) -> None:
+        if self._task_manager is None:
+            return
+        if self._active_task_id == task_id and self._active_cancel_event is not None:
+            self._active_cancel_event.set()
+            return
+        task = self._task_manager.get_task(task_id)
+        if task and task.status in TaskStatus.ACTIVE_SET:
+            self._task_manager.cancel_task(task_id)
+            self.tasks_screen.refresh(select_task_id=task_id)
+
+    def _on_task_retry(self, task_id: str) -> None:
+        if self._task_manager is None or self._thread is not None:
+            return
+        old = self._task_manager.get_task(task_id)
+        if old is None:
+            return
+        new_rec, _ = self._task_manager.create_task(
+            request=old.original_request,
+            source=old.source,
+            provider=self._brain.active_provider_name,
+            model=self._brain.active_model_name,
+            prevent_duplicate=False,
+        )
+        self.tasks_screen.refresh(select_task_id=new_rec.id)
+        self._execute_query(new_rec.original_request, task_id=new_rec.id)
+
+    def _on_task_approval_decided(self, approval_id: int, approved: bool) -> None:
+        if self._task_manager is None:
+            return
+        res = self._task_manager.resolve_approval(approval_id, approved)
+        if res is not None:
+            if not approved:
+                self._task_manager.cancel_task(res.task_id)
+            else:
+                self._task_manager.transition(
+                    res.task_id,
+                    TaskStatus.QUEUED,
+                    activity="Approved; queued",
+                    event_message=f"User approved {res.action_name}",
+                )
+            self.tasks_screen.refresh(select_task_id=res.task_id)
 
     def _on_worker_finished(self, response: ProviderResponse) -> None:
         self._play_beep(988, 30)
@@ -682,10 +832,14 @@ class ZetroMainWindow(QMainWindow):
         self.terminal_screen.mic_button.setEnabled(False)
 
         thread = QThread(self)
+        recent_user = tuple(
+            m.content for m in self._brain.history if m.role == "user"
+        )[-1:]
         worker = TranscriptionWorker(
             self._stt,
             audio,  # type: ignore[arg-type]
-            language=self._voice.stt_language,
+            voice_settings=self._voice,
+            recent_turns=recent_user,
         )
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -699,8 +853,25 @@ class ZetroMainWindow(QMainWindow):
         self._stt_worker = worker
         thread.start()
 
-    def _on_transcription_finished(self, text: str) -> None:
-        cleaned = text.strip()
+    def _on_transcription_finished(self, result: object) -> None:
+        if isinstance(result, str):
+            # Backward-compatible path if a plain string is emitted
+            cleaned = result.strip()
+            is_uncertain = False
+            telemetry = f"STT: {self._stt.model_size} | {self._stt.backend_label}"
+        else:
+            res: TranscriptionResult = result  # type: ignore[assignment]
+            cleaned = res.text.strip()
+            is_uncertain = res.is_uncertain
+            corr_flag = "ON" if res.correction_applied else "RAW"
+            clip_flag = " | CLIPPED" if res.clipped else ""
+            telemetry = (
+                f"STT: {res.model_size} | {res.device_used} | "
+                f"AUDIO: {res.audio_duration_s:.1f}s | LAT: {res.latency_s:.2f}s | "
+                f"CORR: {corr_flag}{clip_flag}"
+            )
+        self.terminal_screen.set_stt_telemetry(telemetry)
+
         if not cleaned:
             self.terminal_screen.voice_status_label.setText(
                 "LISTENING ACTIVE"
@@ -709,11 +880,34 @@ class ZetroMainWindow(QMainWindow):
             )
             return
 
-        # Display recognized text in chat input and route through normal pipeline
-        self.terminal_screen.input_field.setText(cleaned)
+        if is_uncertain:
+            self.terminal_screen.input_field.setText(cleaned)
+            self.terminal_screen.input_field.setFocus()
+            self.terminal_screen.voice_status_label.setText(
+                "VOICE: UNCERTAIN - REVIEW & PRESS ENTER"
+            )
+            self.terminal_screen.append_system_message(
+                f"Low-confidence transcript (review before sending): '{cleaned}'",
+                is_error=False,
+            )
+            return
+
+        now = time.monotonic()
+        if (
+            self._voice.continuous_listening_enabled
+            and cleaned.lower() == self._last_submitted_transcript.lower()
+            and (now - self._last_submitted_time) < 4.0
+        ):
+            return
+
+        self._last_submitted_transcript = cleaned
+        self._last_submitted_time = now
+        if self._voice.transcript_preview_enabled:
+            self.terminal_screen.input_field.setText(cleaned)
+            self.terminal_screen.input_field.clear()
         self.terminal_screen.voice_status_label.setText("VOICE: TRANSCRIBED")
-        self.terminal_screen.input_field.clear()
-        self._on_send_message(cleaned)
+        source = "voice_listen" if self._voice.continuous_listening_enabled else "voice_ptt"
+        self._on_send_message(cleaned, source=source)
 
     def _on_transcription_error(self, error_msg: str) -> None:
         self.terminal_screen.append_system_message(error_msg, is_error=True)
@@ -889,6 +1083,8 @@ class ZetroMainWindow(QMainWindow):
         if self._thread is not None:
             self._thread.deleteLater()
             self._thread = None
+        self._active_task_id = None
+        self._active_cancel_event = None
         self.terminal_screen.set_busy(False)
         self.provider_combo.setEnabled(True)
         self._populate_provider_and_model_controls()

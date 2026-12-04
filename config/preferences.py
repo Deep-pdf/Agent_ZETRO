@@ -83,15 +83,33 @@ def load_voice_preferences(prefs_path: Path = DEFAULT_PREFS_PATH) -> VoiceSettin
     if not isinstance(raw, dict):
         return defaults
 
+    raw_vocab = raw.get("custom_vocabulary", [])
+    vocab = tuple(str(v).strip() for v in raw_vocab if str(v).strip()) if isinstance(raw_vocab, list) else ()
+
     return VoiceSettings(
         voice_enabled=bool(raw.get("voice_enabled", defaults.voice_enabled)),
         tts_enabled=bool(raw.get("tts_enabled", defaults.tts_enabled)),
         stt_language=str(raw.get("stt_language", defaults.stt_language)),
         stt_model=str(raw.get("stt_model", defaults.stt_model)),
+        performance_mode=str(raw.get("performance_mode", defaults.performance_mode)),
         tts_voice=str(raw.get("tts_voice", defaults.tts_voice)),
         speech_speed=float(raw.get("speech_speed", defaults.speech_speed)),
         speech_volume=float(raw.get("speech_volume", defaults.speech_volume)),
         microphone_device=str(raw.get("microphone_device", defaults.microphone_device)),
+        input_sensitivity=float(raw.get("input_sensitivity", defaults.input_sensitivity)),
+        noise_suppression_enabled=bool(
+            raw.get("noise_suppression_enabled", defaults.noise_suppression_enabled)
+        ),
+        context_correction_enabled=bool(
+            raw.get("context_correction_enabled", defaults.context_correction_enabled)
+        ),
+        transcript_preview_enabled=bool(
+            raw.get("transcript_preview_enabled", defaults.transcript_preview_enabled)
+        ),
+        confidence_threshold=float(
+            raw.get("confidence_threshold", defaults.confidence_threshold)
+        ),
+        custom_vocabulary=vocab,
         # Privacy: continuous listening never auto-starts silently on launch.
         continuous_listening_enabled=False,
     )

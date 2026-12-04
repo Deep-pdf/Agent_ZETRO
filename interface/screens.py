@@ -35,7 +35,7 @@ from core.brain import ZetroBrain
 from core.discovery import ConnectionStatus, DiscoverySnapshot
 from interface.theme import ThemeConfig
 from memory.manager import MemoryManager
-from voice.audio import list_microphones
+from voice.audio import AudioError, list_microphones, test_microphone_quality
 from voice.config import VoiceSettings
 from voice.tts import LocalTTS
 
@@ -180,6 +180,10 @@ class TerminalScreen(QWidget):
         self.route_label.setObjectName("HeaderSubtitle")
         term_layout.addWidget(self.route_label)
 
+        self.stt_telemetry_label = QLabel("STT: STANDBY")
+        self.stt_telemetry_label.setObjectName("HeaderSubtitle")
+        term_layout.addWidget(self.stt_telemetry_label)
+
         root.addWidget(term_frame, stretch=1)
 
         # Voice control strip
@@ -290,6 +294,10 @@ class TerminalScreen(QWidget):
     def set_routing_reason(self, reason: str) -> None:
         """Display the latest routing decision reason in the terminal status strip."""
         self.route_label.setText(f"ROUTE: {reason}" if reason else "ROUTE: STANDBY")
+
+    def set_stt_telemetry(self, summary: str) -> None:
+        """Display real measured STT model, backend, latency, and correction status."""
+        self.stt_telemetry_label.setText(summary)
 
     def append_ai_message(self, provider: str, model: str, text: str) -> None:
         """Display an AI response, optionally with retro typing animation."""
@@ -874,11 +882,18 @@ class SettingsScreen(QWidget):
         form.addRow("VOICE OUTPUT:", self.tts_enabled_checkbox)
 
         self.stt_model_combo = QComboBox()
-        self.stt_model_combo.addItems(["tiny.en", "base.en", "small.en", "medium.en"])
+        self.stt_model_combo.addItems(["base.en", "small.en", "tiny.en", "medium.en"])
         stt_idx = self.stt_model_combo.findText(self._voice.stt_model)
         if stt_idx >= 0:
             self.stt_model_combo.setCurrentIndex(stt_idx)
         form.addRow("WHISPER MODEL:", self.stt_model_combo)
+
+        self.perf_mode_combo = QComboBox()
+        self.perf_mode_combo.addItems(["auto", "fast", "balanced", "accuracy"])
+        pm_idx = self.perf_mode_combo.findText(self._voice.performance_mode)
+        if pm_idx >= 0:
+            self.perf_mode_combo.setCurrentIndex(pm_idx)
+        form.addRow("PERFORMANCE MODE:", self.perf_mode_combo)
 
         self.mic_combo = QComboBox()
         self.mic_combo.addItem("System Default")
@@ -889,6 +904,41 @@ class SettingsScreen(QWidget):
             if mic_idx >= 0:
                 self.mic_combo.setCurrentIndex(mic_idx)
         form.addRow("MICROPHONE:", self.mic_combo)
+
+        mic_test_row = QHBoxLayout()
+        self.test_mic_button = QPushButton("[ TEST MIC ]")
+        self.test_mic_button.clicked.connect(self._on_test_mic)
+        self.mic_test_label = QLabel("Click to calibrate room noise floor")
+        self.mic_test_label.setObjectName("HeaderSubtitle")
+        mic_test_row.addWidget(self.test_mic_button)
+        mic_test_row.addWidget(self.mic_test_label, stretch=1)
+        form.addRow("MIC CALIBRATION:", mic_test_row)
+
+        self.sensitivity_slider = QSlider(Qt.Orientation.Horizontal)
+        self.sensitivity_slider.setRange(2, 50)  # 0.002 .. 0.050
+        self.sensitivity_slider.setValue(int(round(self._voice.input_sensitivity * 1000)))
+        form.addRow("INPUT SENSITIVITY:", self.sensitivity_slider)
+
+        self.noise_suppression_checkbox = QCheckBox("ENABLE NOISE SUPPRESSION")
+        self.noise_suppression_checkbox.setChecked(self._voice.noise_suppression_enabled)
+        form.addRow("NOISE FILTER:", self.noise_suppression_checkbox)
+
+        self.context_correction_checkbox = QCheckBox("ENABLE CONTEXT-AWARE CORRECTION")
+        self.context_correction_checkbox.setChecked(self._voice.context_correction_enabled)
+        form.addRow("CONTEXT CORRECT:", self.context_correction_checkbox)
+
+        self.transcript_preview_checkbox = QCheckBox("PREVIEW TRANSCRIPT IN INPUT BAR")
+        self.transcript_preview_checkbox.setChecked(self._voice.transcript_preview_enabled)
+        form.addRow("TRANSCRIPT PREVIEW:", self.transcript_preview_checkbox)
+
+        self.confidence_slider = QSlider(Qt.Orientation.Horizontal)
+        self.confidence_slider.setRange(-150, -20)  # -1.50 .. -0.20
+        self.confidence_slider.setValue(int(round(self._voice.confidence_threshold * 100)))
+        form.addRow("CONFIDENCE THRESHOLD:", self.confidence_slider)
+
+        self.vocab_input = QLineEdit(", ".join(self._voice.custom_vocabulary))
+        self.vocab_input.setPlaceholderText("Comma-separated custom terms (e.g. FastAPI, CUDA)")
+        form.addRow("CUSTOM VOCABULARY:", self.vocab_input)
 
         self.tts_voice_combo = QComboBox()
         available_voices = LocalTTS().list_voices()
@@ -936,6 +986,20 @@ class SettingsScreen(QWidget):
         self.openai_model_input.setText(settings.openai_model)
         self.ollama_model_input.setText(settings.ollama_model)
 
+    def _on_test_mic(self) -> None:
+        """Capture a brief sample to measure microphone noise floor & clipping."""
+        dev = "" if self.mic_combo.currentText() == "System Default" else self.mic_combo.currentText()
+        try:
+            stats = test_microphone_quality(device_name=dev, duration_s=1.0)
+            rec_sens = float(stats["recommended_sensitivity"])
+            self.sensitivity_slider.setValue(int(round(rec_sens * 1000)))
+            clip_note = "CLIPPED!" if stats["clipped"] else "OK"
+            self.mic_test_label.setText(
+                f"RMS: {stats['rms']} | PEAK: {stats['peak']} ({clip_note}) | REC: {rec_sens}"
+            )
+        except AudioError as exc:
+            self.mic_test_label.setText(str(exc))
+
     def _on_apply(self) -> None:
         new_settings = replace(
             self._settings,
@@ -953,17 +1017,27 @@ class SettingsScreen(QWidget):
             typing_animation_enabled=self.typing_checkbox.isChecked(),
             sound_effects_enabled=self.sound_checkbox.isChecked(),
         )
+        vocab_terms = tuple(
+            t.strip() for t in self.vocab_input.text().split(",") if t.strip()
+        )
         new_voice = VoiceSettings(
             voice_enabled=self.voice_enabled_checkbox.isChecked(),
             tts_enabled=self.tts_enabled_checkbox.isChecked(),
             stt_language=self._voice.stt_language,
             stt_model=self.stt_model_combo.currentText(),
+            performance_mode=self.perf_mode_combo.currentText(),
             tts_voice=self.tts_voice_combo.currentText(),
             speech_speed=self.speech_speed_slider.value() / 100.0,
             speech_volume=self.speech_volume_slider.value() / 100.0,
             microphone_device=""
             if self.mic_combo.currentText() == "System Default"
             else self.mic_combo.currentText(),
+            input_sensitivity=self.sensitivity_slider.value() / 1000.0,
+            noise_suppression_enabled=self.noise_suppression_checkbox.isChecked(),
+            context_correction_enabled=self.context_correction_checkbox.isChecked(),
+            transcript_preview_enabled=self.transcript_preview_checkbox.isChecked(),
+            confidence_threshold=self.confidence_slider.value() / 100.0,
+            custom_vocabulary=vocab_terms,
             continuous_listening_enabled=self._voice.continuous_listening_enabled,
         )
         self._settings = new_settings
