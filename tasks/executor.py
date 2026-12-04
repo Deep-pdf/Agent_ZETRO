@@ -317,10 +317,21 @@ class TaskExecutor:
             if not isinstance(raw_args, dict):
                 raw_args = {}
 
-            # Check approval before executing protected/overwrite actions
-            needs_app, app_detail = self._requires_user_approval(tool_name, raw_args)
-            if needs_app:
-                approval = self._tasks.request_approval(task_id, tool_name, app_detail)
+            # Centralized permission & path validation before execution
+            perm_check = self._tools.check_permission(tool_name, raw_args, self._permissions)
+            approved_for_step = False
+            if perm_check.valid and perm_check.needs_approval:
+                policy_ver_at_request = self._permissions.policy_version
+                detail_payload = json.dumps(
+                    {
+                        "tool": tool_name,
+                        "operation": perm_check.operation,
+                        "path": perm_check.target_path,
+                        "exists": perm_check.exists,
+                        "reason": perm_check.reason,
+                    }
+                )
+                approval = self._tasks.request_approval(task_id, tool_name, detail_payload)
                 wait_evt = self._approvals.register(approval.id)
                 emit_update()
                 if on_approval_requested is not None:
@@ -335,10 +346,17 @@ class TaskExecutor:
                     wait_evt.wait(0.15)
 
                 approved = self._approvals.consume_decision(approval.id)
-                if not approved:
+                # Revalidate policy version immediately before executing
+                if not approved or self._permissions.policy_version != policy_ver_at_request:
+                    if approved and self._permissions.policy_version != policy_ver_at_request:
+                        self._tasks.add_step_event(
+                            task_id,
+                            "Authorization revoked because permission settings changed.",
+                        )
                     self._tasks.cancel_task(task_id, actions_performed=actions_performed)
                     emit_update()
                     return ExecutionOutcome(task_id=task_id, status=TaskStatus.CANCELLED)
+                approved_for_step = True
 
             progress = int((step / float(self._max_steps)) * 90)
             self._tasks.transition(
@@ -352,7 +370,12 @@ class TaskExecutor:
             )
             emit_update()
 
-            result: ToolResult = self._tools.execute(tool_name, raw_args, self._permissions)
+            result: ToolResult = self._tools.execute(
+                tool_name,
+                raw_args,
+                self._permissions,
+                approved=approved_for_step,
+            )
             if result.success:
                 actions_performed.append(f"Executed {tool_name}({json.dumps(raw_args)})")
                 for f in result.files_changed:

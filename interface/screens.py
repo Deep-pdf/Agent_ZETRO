@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import html
+from pathlib import Path
 import platform
 import sys
 import time
@@ -13,6 +14,7 @@ from PySide6.QtGui import QColor, QPainter, QPaintEvent, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -35,6 +37,7 @@ from core.brain import ZetroBrain
 from core.discovery import ConnectionStatus, DiscoverySnapshot
 from interface.theme import ThemeConfig
 from memory.manager import MemoryManager
+from security.permissions import PermissionErrorDetail, PermissionManager, PermissionMode
 from voice.audio import AudioError, list_microphones, test_microphone_quality
 from voice.config import VoiceSettings
 from voice.tts import LocalTTS
@@ -782,18 +785,21 @@ class SettingsScreen(QWidget):
     """Pip-Boy terminal configuration screen (never exposes API keys)."""
 
     settings_applied = Signal(object, object, object)  # (Settings, ThemeConfig, VoiceSettings)
+    permissions_changed = Signal()
 
     def __init__(
         self,
         settings: Settings,
         theme: ThemeConfig,
         voice_settings: VoiceSettings | None = None,
+        permission_manager: PermissionManager | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._settings = settings
         self._theme = theme
         self._voice = voice_settings if voice_settings is not None else VoiceSettings()
+        self._permissions = permission_manager
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -961,6 +967,44 @@ class SettingsScreen(QWidget):
         self.speech_volume_slider.setValue(int(self._voice.speech_volume * 100))
         form.addRow("SPEECH VOLUME:", self.speech_volume_slider)
 
+        perm_header = QLabel("PERMISSION CONTROL CENTER")
+        perm_header.setObjectName("PanelHeader")
+        form.addRow(perm_header)
+
+        self.perm_mode_combo = QComboBox()
+        self.perm_mode_combo.addItems(list(PermissionMode.ALL_MODES))
+        self.perm_mode_combo.currentTextChanged.connect(self._on_perm_mode_changed)
+        form.addRow("PERMISSION MODE:", self.perm_mode_combo)
+
+        self.perm_mode_desc = QLabel("")
+        self.perm_mode_desc.setWordWrap(True)
+        self.perm_mode_desc.setObjectName("HeaderSubtitle")
+        form.addRow("MODE POLICY:", self.perm_mode_desc)
+
+        self.approved_dirs_list = QListWidget()
+        self.approved_dirs_list.setMaximumHeight(110)
+        form.addRow("APPROVED DIRECTORIES:", self.approved_dirs_list)
+
+        dir_btn_row = QHBoxLayout()
+        self.add_dir_button = QPushButton("[ ADD DIRECTORY ]")
+        self.add_dir_button.clicked.connect(self._on_add_directory)
+        self.remove_dir_button = QPushButton("[ REMOVE DIRECTORY ]")
+        self.remove_dir_button.clicked.connect(self._on_remove_directory)
+        self.revoke_button = QPushButton("[ EMERGENCY REVOKE / RESET ]")
+        self.revoke_button.clicked.connect(self._on_emergency_revoke)
+        dir_btn_row.addWidget(self.add_dir_button)
+        dir_btn_row.addWidget(self.remove_dir_button)
+        dir_btn_row.addWidget(self.revoke_button)
+        dir_btn_row.addStretch(1)
+        form.addRow("DIRECTORY CONTROLS:", dir_btn_row)
+
+        self.perm_log_view = QTextEdit()
+        self.perm_log_view.setReadOnly(True)
+        self.perm_log_view.setMaximumHeight(140)
+        form.addRow("PERMISSION ACTIVITY LOG:", self.perm_log_view)
+
+        self.refresh_permissions_ui()
+
         scroll.setWidget(panel)
         root.addWidget(scroll, stretch=1)
 
@@ -985,6 +1029,76 @@ class SettingsScreen(QWidget):
         self.gemini_model_input.setText(settings.gemini_model)
         self.openai_model_input.setText(settings.openai_model)
         self.ollama_model_input.setText(settings.ollama_model)
+
+    def refresh_permissions_ui(self) -> None:
+        """Refresh permission mode description, approved directories, and audit log."""
+        mode = self.perm_mode_combo.currentText()
+        self.perm_mode_desc.setText(PermissionMode.DESCRIPTIONS.get(mode, ""))
+
+        if self._permissions is None:
+            for w in (
+                self.perm_mode_combo,
+                self.add_dir_button,
+                self.remove_dir_button,
+                self.revoke_button,
+            ):
+                w.setEnabled(False)
+            return
+
+        self.perm_mode_combo.blockSignals(True)
+        idx = self.perm_mode_combo.findText(self._permissions.mode)
+        if idx >= 0:
+            self.perm_mode_combo.setCurrentIndex(idx)
+        self.perm_mode_combo.blockSignals(False)
+        self.perm_mode_desc.setText(PermissionMode.DESCRIPTIONS.get(self._permissions.mode, ""))
+
+        self.approved_dirs_list.clear()
+        for d in self._permissions.allowed_dirs:
+            self.approved_dirs_list.addItem(str(d))
+
+        entries = self._permissions.get_activity_log(limit=30)
+        lines = [
+            f"{e.timestamp} | {e.operation:12s} | {e.decision:16s} | {e.path} | {e.result}"
+            for e in entries
+        ]
+        self.perm_log_view.setPlainText("\n".join(lines) if lines else "No permission events recorded yet.")
+
+    def _on_perm_mode_changed(self, mode: str) -> None:
+        if self._permissions is None:
+            return
+        self._permissions.set_mode(mode)
+        self.refresh_permissions_ui()
+        self.permissions_changed.emit()
+
+    def _on_add_directory(self) -> None:
+        if self._permissions is None:
+            return
+        chosen = QFileDialog.getExistingDirectory(self, "Select Approved Directory")
+        if not chosen:
+            return
+        try:
+            self._permissions.add_directory(Path(chosen))
+            self.refresh_permissions_ui()
+            self.permissions_changed.emit()
+        except PermissionErrorDetail as exc:
+            QMessageBox.warning(self, "DIRECTORY BLOCKED", str(exc))
+
+    def _on_remove_directory(self) -> None:
+        if self._permissions is None:
+            return
+        item = self.approved_dirs_list.currentItem()
+        if item is None:
+            return
+        self._permissions.remove_directory(Path(item.text()))
+        self.refresh_permissions_ui()
+        self.permissions_changed.emit()
+
+    def _on_emergency_revoke(self) -> None:
+        if self._permissions is None:
+            return
+        self._permissions.emergency_revoke()
+        self.refresh_permissions_ui()
+        self.permissions_changed.emit()
 
     def _on_test_mic(self) -> None:
         """Capture a brief sample to measure microphone noise floor & clipping."""

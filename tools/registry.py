@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
-from security.permissions import PermissionErrorDetail, PermissionManager
+from security.permissions import (
+    FileOperation,
+    PermissionErrorDetail,
+    PermissionManager,
+)
 
 
 @dataclass(frozen=True)
@@ -30,14 +35,32 @@ class ToolResult:
 
 
 @dataclass(frozen=True)
+class PermissionCheckResult:
+    """Outcome of pre-execution permission & path validation."""
+
+    valid: bool
+    needs_approval: bool
+    reason: str = ""
+    operation: str = FileOperation.NONE
+    target_path: str = ""
+    exists: bool = False
+    error: str | None = None
+
+
+@dataclass(frozen=True)
 class ToolSpec:
     """Metadata, schema, and handler for a registered ZETRO tool."""
 
     name: str
     description: str
     parameters: tuple[ToolParameter, ...] = ()
+    operation_type: str = FileOperation.NONE
+    path_arg_name: str | None = "path"
     requires_approval: bool = False
-    handler: Callable[..., ToolResult] = field(repr=False, default=lambda **_kw: ToolResult(False, error="No handler"))
+    handler: Callable[..., ToolResult] = field(
+        repr=False,
+        default=lambda **_kw: ToolResult(False, error="No handler"),
+    )
 
 
 class ToolRegistry:
@@ -81,18 +104,21 @@ class ToolRegistry:
         allowed_names = {p.name for p in spec.parameters}
         unknown = set(raw_args.keys()) - allowed_names
         if unknown:
-            raise ValueError(f"Unknown argument(s) for '{spec.name}': {', '.join(sorted(unknown))}")
+            raise ValueError(
+                f"Unknown argument(s) for '{spec.name}': {', '.join(sorted(unknown))}"
+            )
 
         validated: dict[str, Any] = {}
         for param in spec.parameters:
             if param.name not in raw_args or raw_args[param.name] is None:
                 if param.required:
-                    raise ValueError(f"Missing required argument '{param.name}' for '{spec.name}'.")
+                    raise ValueError(
+                        f"Missing required argument '{param.name}' for '{spec.name}'."
+                    )
                 validated[param.name] = param.default
                 continue
 
             val = raw_args[param.name]
-            # Python bool is a subclass of int; guard explicitly
             if param.param_type is int and isinstance(val, bool):
                 raise ValueError(f"Argument '{param.name}' must be an int, not bool.")
             if not isinstance(val, param.param_type):
@@ -103,17 +129,93 @@ class ToolRegistry:
 
         return validated
 
+    def check_permission(
+        self,
+        name: str,
+        raw_args: dict[str, Any],
+        permission_manager: PermissionManager,
+    ) -> PermissionCheckResult:
+        """Validate arguments, canonical path, and permission mode centrally."""
+        spec = self.get(name)
+        if spec is None:
+            return PermissionCheckResult(
+                valid=False,
+                needs_approval=False,
+                error=f"Unknown tool '{name}'.",
+            )
+
+        try:
+            args = self.validate_args(spec, raw_args)
+        except ValueError as exc:
+            return PermissionCheckResult(valid=False, needs_approval=False, error=str(exc))
+
+        resolved_path: Path | None = None
+        if spec.operation_type != FileOperation.NONE and spec.path_arg_name:
+            raw_path = args.get(spec.path_arg_name)
+            if isinstance(raw_path, str):
+                try:
+                    resolved_path = permission_manager.validate_path(raw_path)
+                except PermissionErrorDetail as exc:
+                    return PermissionCheckResult(
+                        valid=False,
+                        needs_approval=False,
+                        operation=spec.operation_type,
+                        target_path=raw_path,
+                        error=str(exc),
+                    )
+
+        exists = resolved_path.exists() if resolved_path is not None else False
+        overwrite = bool(args.get("overwrite", False))
+        needs_app, reason = permission_manager.requires_approval(
+            operation=spec.operation_type,
+            target_path=resolved_path,
+            overwrite=overwrite,
+        )
+        if spec.requires_approval and not needs_app:
+            needs_app = True
+            reason = f"Tool '{spec.name}' requires explicit confirmation."
+
+        return PermissionCheckResult(
+            valid=True,
+            needs_approval=needs_app,
+            reason=reason,
+            operation=spec.operation_type,
+            target_path=str(resolved_path) if resolved_path is not None else "",
+            exists=exists,
+        )
+
     def execute(
         self,
         name: str,
         raw_args: dict[str, Any],
         permission_manager: PermissionManager,
+        approved: bool = False,
     ) -> ToolResult:
-        """Validate arguments, invoke the tool with permission checks, and audit-log."""
+        """Validate arguments, enforce permissions, invoke handler, and audit-log."""
         spec = self.get(name)
         if spec is None:
             err = f"Unknown tool '{name}'."
             permission_manager.log_invocation(name, False, err)
+            return ToolResult(success=False, error=err)
+
+        check = self.check_permission(name, raw_args, permission_manager)
+        if not check.valid:
+            permission_manager.log_invocation(
+                name,
+                False,
+                check.error or "Validation failed",
+                path=check.target_path,
+            )
+            return ToolResult(success=False, error=check.error)
+
+        if check.needs_approval and not approved:
+            err = f"Approval required for '{name}': {check.reason}"
+            permission_manager.record_activity(
+                check.operation,
+                check.target_path or "-",
+                "DENIED_NO_APPROVAL",
+                err,
+            )
             return ToolResult(success=False, error=err)
 
         try:
@@ -123,15 +225,16 @@ class ToolRegistry:
                 name,
                 result.success,
                 result.error or "ok",
+                path=check.target_path,
             )
             return result
         except PermissionErrorDetail as exc:
-            permission_manager.log_invocation(name, False, str(exc))
+            permission_manager.log_invocation(name, False, str(exc), path=check.target_path)
             return ToolResult(success=False, error=str(exc))
         except ValueError as exc:
-            permission_manager.log_invocation(name, False, str(exc))
+            permission_manager.log_invocation(name, False, str(exc), path=check.target_path)
             return ToolResult(success=False, error=str(exc))
         except Exception as exc:
             err = f"Tool '{name}' failed ({type(exc).__name__}): {exc}"
-            permission_manager.log_invocation(name, False, err)
+            permission_manager.log_invocation(name, False, err, path=check.target_path)
             return ToolResult(success=False, error=err)

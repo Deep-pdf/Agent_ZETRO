@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime
+import json
 import logging
 import threading
 import time
@@ -13,6 +14,7 @@ from PySide6.QtGui import QCloseEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -23,7 +25,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config.preferences import save_user_preferences, save_voice_preferences
+from config.preferences import (
+    save_permission_preferences,
+    save_user_preferences,
+    save_voice_preferences,
+)
 from config.settings import Settings
 from core.brain import ZetroBrain
 from core.discovery import (
@@ -32,6 +38,7 @@ from core.discovery import (
     ProviderStatus,
 )
 from core.router import AIRouter
+from interface.approval_dialog import AuthorizationDialog
 from interface.crt_effects import CRTOverlay
 from interface.screens import (
     MemoryScreen,
@@ -44,7 +51,7 @@ from interface.tasks_screen import TasksScreen
 from interface.theme import ThemeConfig, build_stylesheet
 from interface.worker import ChatWorker, DiscoveryWorker, TTSWorker, TranscriptionWorker
 from providers.base_provider import ProviderError, ProviderResponse
-from security.permissions import PermissionManager
+from security.permissions import PermissionManager, PermissionMode
 from tasks.executor import TaskExecutor
 from tasks.manager import TaskManager, is_actionable_task
 from tasks.models import TaskStatus
@@ -85,6 +92,7 @@ class ZetroMainWindow(QMainWindow):
         voice_settings: VoiceSettings | None = None,
         task_manager: TaskManager | None = None,
         task_executor: TaskExecutor | None = None,
+        permission_manager: PermissionManager | None = None,
         stt: LocalSTT | None = None,
         tts: LocalTTS | None = None,
         recorder: AudioRecorder | None = None,
@@ -98,6 +106,16 @@ class ZetroMainWindow(QMainWindow):
         self._theme = theme if theme is not None else ThemeConfig()
         self._voice = voice_settings if voice_settings is not None else VoiceSettings()
         self._task_manager = task_manager
+        self._permission_manager = (
+            permission_manager
+            if permission_manager is not None
+            else PermissionManager(
+                allowed_dirs=settings.allowed_dirs,
+                require_confirmation=settings.require_confirmation,
+                mode=PermissionMode.PARTIAL_PERMISSION,
+                base_dir=settings.base_dir,
+            )
+        )
         if task_executor is not None:
             self._task_executor: TaskExecutor | None = task_executor
         elif task_manager is not None:
@@ -105,10 +123,7 @@ class ZetroMainWindow(QMainWindow):
                 router=brain.router,
                 task_manager=task_manager,
                 tool_registry=create_default_registry(),
-                permission_manager=PermissionManager(
-                    allowed_dirs=settings.allowed_dirs,
-                    require_confirmation=settings.require_confirmation,
-                ),
+                permission_manager=self._permission_manager,
                 memory_manager=brain.memory_manager,
             )
         else:
@@ -260,7 +275,12 @@ class ZetroMainWindow(QMainWindow):
         self.tasks_screen = TasksScreen(self._task_manager)
         self.memory_screen = MemoryScreen(self._brain.memory_manager)
         self.modules_screen = ModulesScreen()
-        self.settings_screen = SettingsScreen(self._settings, self._theme, self._voice)
+        self.settings_screen = SettingsScreen(
+            self._settings,
+            self._theme,
+            self._voice,
+            permission_manager=self._permission_manager,
+        )
 
         self.terminal_screen.send_requested.connect(
             lambda txt: self._on_send_message(txt, source="text")
@@ -283,6 +303,7 @@ class ZetroMainWindow(QMainWindow):
         )
         self.memory_screen.status_message.connect(self._on_status_notice)
         self.settings_screen.settings_applied.connect(self._on_settings_applied)
+        self.settings_screen.permissions_changed.connect(self._on_permissions_changed)
 
         self.stack.addWidget(self.status_screen)    # 0
         self.stack.addWidget(self.terminal_screen)  # 1
@@ -731,6 +752,7 @@ class ZetroMainWindow(QMainWindow):
     def _on_worker_task_updated(self, task_id: str) -> None:
         """Safely refresh TasksScreen on the main GUI thread."""
         self.tasks_screen.refresh(select_task_id=task_id)
+        self.settings_screen.refresh_permissions_ui()
 
     @Slot(str)
     def _on_worker_cancelled(self, task_id: str) -> None:
@@ -822,14 +844,53 @@ class ZetroMainWindow(QMainWindow):
         self.tasks_screen.refresh()
         self.footer_center.setText(f"STATUS: CLEARED {removed} TASK RECORD(S)")
 
+    def _on_permissions_changed(self) -> None:
+        save_permission_preferences(
+            self._permission_manager.mode,
+            self._permission_manager.allowed_dirs,
+        )
+        self.footer_center.setText(
+            f"STATUS: PERMISSION MODE = {self._permission_manager.mode}"
+        )
+
     @Slot(str)
     def _on_worker_approval_requested(self, task_id: str) -> None:
         self.tasks_screen.refresh(select_task_id=task_id)
         self.terminal_screen.append_system_message(
-            f"Task {task_id} requires approval in [ TASKS ] before continuing.",
+            f"Task {task_id} requires authorization.",
             is_error=False,
         )
         self.footer_center.setText(f"STATUS: TASK {task_id} WAITING FOR APPROVAL")
+        if self._task_manager is None:
+            return
+        approvals = self._task_manager.list_approvals(task_id)
+        pending = [a for a in approvals if a.status == "PENDING"]
+        if not pending:
+            return
+        approval = pending[-1]
+        payload: dict[str, object] = {}
+        try:
+            if approval.detail_payload:
+                parsed = json.loads(approval.detail_payload)
+                if isinstance(parsed, dict):
+                    payload = parsed
+        except Exception:
+            payload = {}
+        operation = str(payload.get("operation", approval.action_name))
+        target_path = str(payload.get("path", approval.target_path or ""))
+        exists = bool(payload.get("exists", False))
+        reason = str(payload.get("reason", "Authorization required by current permission mode."))
+        dialog = AuthorizationDialog(
+            task_id=task_id,
+            operation=operation,
+            target_path=target_path,
+            exists=exists,
+            reason=reason,
+            parent=self,
+        )
+        approved = dialog.exec() == QDialog.DialogCode.Accepted
+        self._on_task_approval_decided(approval.id, approved)
+        self.settings_screen.refresh_permissions_ui()
 
     def _on_task_approval_decided(self, approval_id: int, approved: bool) -> None:
         if self._task_manager is None:

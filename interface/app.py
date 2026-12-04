@@ -8,7 +8,11 @@ import sys
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from config.logging_config import setup_logging
-from config.preferences import load_user_preferences, load_voice_preferences
+from config.preferences import (
+    load_permission_preferences,
+    load_user_preferences,
+    load_voice_preferences,
+)
 from config.settings import Settings, get_settings
 from core.brain import ZetroBrain
 from core.health import run_health_check
@@ -17,6 +21,7 @@ from interface.main_window import ZetroMainWindow
 from interface.theme import ThemeConfig, build_stylesheet
 from memory.manager import MemoryManager
 from providers.base_provider import ProviderError
+from security.permissions import PermissionManager
 from tasks.manager import TaskManager
 
 
@@ -69,12 +74,20 @@ def launch_gui(settings: Settings | None = None) -> int:
         )
 
     voice_settings = load_voice_preferences()
+    perm_mode, perm_dirs = load_permission_preferences(active_settings.allowed_dirs)
+    permission_manager = PermissionManager(
+        allowed_dirs=perm_dirs,
+        require_confirmation=active_settings.require_confirmation,
+        mode=perm_mode,
+        base_dir=active_settings.base_dir,
+    )
     window = ZetroMainWindow(
         settings=active_settings,
         brain=brain,
         theme=theme,
         voice_settings=voice_settings,
         task_manager=task_manager,
+        permission_manager=permission_manager,
     )
     window.show()
     logger.info(

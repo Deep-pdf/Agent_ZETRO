@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 from config.settings import Settings
+from security.permissions import PermissionMode
 from voice.config import VoiceSettings
 
 DEFAULT_PREFS_PATH = Path(__file__).resolve().parent.parent / "memory" / "preferences.json"
@@ -132,5 +133,57 @@ def save_voice_preferences(
     voice_dict = asdict(voice_settings)
     voice_dict["continuous_listening_enabled"] = False
     existing["voice"] = voice_dict
+    prefs_path.parent.mkdir(parents=True, exist_ok=True)
+    prefs_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+
+
+def load_permission_preferences(
+    default_dirs: tuple[Path, ...],
+    prefs_path: Path = DEFAULT_PREFS_PATH,
+) -> tuple[str, tuple[Path, ...]]:
+    """Load saved permission mode and approved directories from preferences JSON."""
+    if not prefs_path.is_file():
+        return PermissionMode.PARTIAL_PERMISSION, default_dirs
+    try:
+        data = json.loads(prefs_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return PermissionMode.PARTIAL_PERMISSION, default_dirs
+
+    raw = data.get("permissions") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return PermissionMode.PARTIAL_PERMISSION, default_dirs
+
+    mode = str(raw.get("mode", PermissionMode.PARTIAL_PERMISSION))
+    if mode not in PermissionMode.ALL_MODES:
+        mode = PermissionMode.PARTIAL_PERMISSION
+
+    raw_dirs = raw.get("allowed_dirs")
+    if isinstance(raw_dirs, list) and raw_dirs:
+        dirs = tuple(Path(str(d)).expanduser().resolve() for d in raw_dirs if str(d).strip())
+        if dirs:
+            return mode, dirs
+
+    return mode, default_dirs
+
+
+def save_permission_preferences(
+    mode: str,
+    allowed_dirs: tuple[Path, ...],
+    prefs_path: Path = DEFAULT_PREFS_PATH,
+) -> None:
+    """Persist permission mode and approved directories (never stores secrets)."""
+    existing: dict = {}
+    if prefs_path.is_file():
+        try:
+            loaded = json.loads(prefs_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, json.JSONDecodeError):
+            existing = {}
+
+    existing["permissions"] = {
+        "mode": mode,
+        "allowed_dirs": [str(d) for d in allowed_dirs],
+    }
     prefs_path.parent.mkdir(parents=True, exist_ok=True)
     prefs_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")

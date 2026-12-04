@@ -7,7 +7,7 @@ import fnmatch
 import platform
 import sys
 
-from security.permissions import PermissionManager
+from security.permissions import FileOperation, PermissionManager
 from tools.registry import ToolParameter, ToolRegistry, ToolResult, ToolSpec
 
 SUPPORTED_TEXT_EXTENSIONS: frozenset[str] = frozenset(
@@ -211,6 +211,8 @@ def create_default_registry() -> ToolRegistry:
             parameters=(
                 ToolParameter("path", str, required=False, description="Directory path", default="."),
             ),
+            operation_type=FileOperation.LIST,
+            path_arg_name="path",
             handler=_tool_list_directory,
         )
     )
@@ -222,6 +224,8 @@ def create_default_registry() -> ToolRegistry:
                 ToolParameter("pattern", str, required=True, description="Filename pattern e.g. *.py"),
                 ToolParameter("directory", str, required=False, description="Root directory", default="."),
             ),
+            operation_type=FileOperation.LIST,
+            path_arg_name="directory",
             handler=_tool_search_files,
         )
     )
@@ -233,6 +237,8 @@ def create_default_registry() -> ToolRegistry:
                 ToolParameter("path", str, required=True, description="File path to read"),
                 ToolParameter("max_chars", int, required=False, description="Max characters", default=8000),
             ),
+            operation_type=FileOperation.READ,
+            path_arg_name="path",
             handler=_tool_read_file,
         )
     )
@@ -243,6 +249,8 @@ def create_default_registry() -> ToolRegistry:
             parameters=(
                 ToolParameter("path", str, required=True, description="Directory path to create"),
             ),
+            operation_type=FileOperation.CREATE_DIR,
+            path_arg_name="path",
             handler=_tool_create_directory,
         )
     )
@@ -255,6 +263,8 @@ def create_default_registry() -> ToolRegistry:
                 ToolParameter("content", str, required=True, description="Text content to write"),
                 ToolParameter("overwrite", bool, required=False, description="Allow overwrite", default=False),
             ),
+            operation_type=FileOperation.CREATE_FILE,
+            path_arg_name="path",
             handler=_tool_create_text_file,
         )
     )
@@ -263,6 +273,8 @@ def create_default_registry() -> ToolRegistry:
             name="get_system_info",
             description="Retrieve basic local OS, Python, and approved directory info.",
             parameters=(),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
             handler=_tool_get_system_info,
         )
     )
@@ -271,6 +283,8 @@ def create_default_registry() -> ToolRegistry:
             name="get_datetime",
             description="Retrieve the current local and UTC date and time.",
             parameters=(),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
             handler=_tool_get_datetime,
         )
     )
