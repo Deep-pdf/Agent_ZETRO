@@ -398,6 +398,20 @@ class SQLiteTaskRepository:
             conn.commit()
             return int(cur.rowcount)
 
+    def delete_task(self, task_id: str) -> bool:
+        """Permanently delete a task and its events/approvals from SQLite."""
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            conn.commit()
+            return cur.rowcount > 0
+
+    def clear_all_tasks(self) -> int:
+        """Permanently delete all task records and their cascaded events/approvals."""
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM tasks")
+            conn.commit()
+            return int(cur.rowcount)
+
     def recover_interrupted_tasks(self) -> int:
         """Mark tasks left active from a prior session as INTERRUPTED."""
         in_flight = (

@@ -6,7 +6,9 @@ from pathlib import Path
 import threading
 from typing import Sequence
 
-from PySide6.QtWidgets import QApplication
+from unittest.mock import patch
+
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from config.settings import Settings
 from core.brain import ZetroBrain
@@ -206,4 +208,44 @@ def test_gui_tasks_tab_creation_from_text_voice_and_exclusion(
     assert window.tasks_screen.task_list.count() == 1
     assert "COMPLETED" in window.tasks_screen.detail_meta.text()
     assert "ZETRO TASK REPORT" in window.tasks_screen.report_view.toPlainText()
+    window.close()
+
+
+def test_gui_delete_any_task_and_clear_history_button(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Verify [ DELETE ] removes any task regardless of status and [ CLEAR HISTORY ] clears all."""
+    db_path = tmp_path / "delete_tasks.sqlite3"
+    settings = Settings(provider="gemini", db_path=db_path)
+    brain = ZetroBrain(AIRouter(settings, providers={"gemini": _StubProvider("gemini", "m1")}))
+    tm = TaskManager(db_path=db_path)
+
+    t1, _ = tm.create_task("Analyze logs", source="text")
+    t2, _ = tm.create_task("Read notes", source="text")
+    tm.complete_task(t2.id, "Done", "gemini", "m1")
+
+    window = ZetroMainWindow(
+        settings=settings,
+        brain=brain,
+        theme=ThemeConfig(typing_animation_enabled=False),
+        task_manager=tm,
+        auto_discover=False,
+    )
+    window.switch_tab(2)  # [ TASKS ]
+    assert hasattr(window.tasks_screen, "clear_history_button")
+    assert window.tasks_screen.clear_history_button.text() == "[ CLEAR HISTORY ]"
+    assert window.tasks_screen.task_list.count() == 2
+
+    # Delete queued/non-completed task t1
+    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+        window.tasks_screen._selected_task_id = t1.id
+        window.tasks_screen.delete_button.click()
+    assert tm.get_task(t1.id) is None
+    assert window.tasks_screen.task_list.count() == 1
+
+    # Clear history removes remaining completed task t2
+    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+        window.tasks_screen.clear_history_button.click()
+    assert tm.get_overview_counts()["total"] == 0
+    assert window.tasks_screen.task_list.count() == 0
     window.close()

@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QSplitter,
@@ -33,6 +34,8 @@ class TasksScreen(QWidget):
     resume_requested = Signal(str)
     cancel_requested = Signal(str)
     retry_requested = Signal(str)
+    delete_requested = Signal(str)
+    clear_history_requested = Signal()
     approval_decided = Signal(int, bool)
     status_notice = Signal(str)
 
@@ -100,9 +103,10 @@ class TasksScreen(QWidget):
         self.filter_combo.currentTextChanged.connect(lambda _t: self.refresh())
         ctrl_layout.addWidget(self.filter_combo)
 
-        self.clear_completed_button = QPushButton("[ CLEAR COMPLETED ]")
-        self.clear_completed_button.clicked.connect(self._on_clear_completed)
-        ctrl_layout.addWidget(self.clear_completed_button)
+        self.clear_history_button = QPushButton("[ CLEAR HISTORY ]")
+        self.clear_history_button.setObjectName("DangerButton")
+        self.clear_history_button.clicked.connect(self._on_clear_history)
+        ctrl_layout.addWidget(self.clear_history_button)
         root.addWidget(ctrl_frame)
 
         # Main two-column split: Task List (left) + Details & Live Execution (right)
@@ -147,6 +151,9 @@ class TasksScreen(QWidget):
         self.retry_button.clicked.connect(self._on_retry_clicked)
         self.copy_report_button = QPushButton("[ COPY REPORT ]")
         self.copy_report_button.clicked.connect(self._on_copy_report)
+        self.delete_button = QPushButton("[ DELETE ]")
+        self.delete_button.setObjectName("DangerButton")
+        self.delete_button.clicked.connect(self._on_delete_clicked)
 
         for btn in (
             self.pause_button,
@@ -154,6 +161,7 @@ class TasksScreen(QWidget):
             self.cancel_button,
             self.retry_button,
             self.copy_report_button,
+            self.delete_button,
         ):
             btn_row.addWidget(btn)
         btn_row.addStretch()
@@ -213,12 +221,33 @@ class TasksScreen(QWidget):
         self.new_task_input.clear()
         self.create_task_requested.emit(text)
 
-    def _on_clear_completed(self) -> None:
+    def _on_clear_history(self) -> None:
         if self._manager is None:
             return
-        count = self._manager.clear_completed_from_active()
-        self.refresh()
-        self.status_notice.emit(f"ARCHIVED {count} COMPLETED/CANCELLED TASK(S)")
+        confirm = QMessageBox.question(
+            self,
+            "CONFIRM CLEAR HISTORY",
+            "Permanently delete all task history and reports?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirm == QMessageBox.StandardButton.Yes:
+            self.clear_history_requested.emit()
+
+    def _on_delete_clicked(self) -> None:
+        if not self._selected_task_id or self._manager is None:
+            return
+        task = self._manager.get_task(self._selected_task_id)
+        label = f"{task.id} ({task.status})" if task else self._selected_task_id
+        confirm = QMessageBox.question(
+            self,
+            "CONFIRM DELETE TASK",
+            f"Permanently delete task {label}?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirm == QMessageBox.StandardButton.Yes:
+            self.delete_requested.emit(self._selected_task_id)
 
     def _on_pause_clicked(self) -> None:
         if self._selected_task_id:
@@ -320,6 +349,7 @@ class TasksScreen(QWidget):
                 self.cancel_button,
                 self.retry_button,
                 self.copy_report_button,
+                self.delete_button,
             ):
                 btn.setEnabled(False)
             return
@@ -354,6 +384,7 @@ class TasksScreen(QWidget):
             task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.INTERRUPTED)
         )
         self.copy_report_button.setEnabled(bool(task.final_report))
+        self.delete_button.setEnabled(True)
 
         # Approvals
         approvals = self._manager.list_approvals(task.id)

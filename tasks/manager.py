@@ -370,3 +370,11 @@ class TaskManager:
 
     def clear_completed_from_active(self) -> int:
         return self._repo.hide_completed_from_active()
+
+    def delete_task(self, task_id: str) -> bool:
+        """Delete a single task record and its events/approvals."""
+        return self._repo.delete_task(task_id)
+
+    def clear_all_tasks(self) -> int:
+        """Delete all task history from SQLite."""
+        return self._repo.clear_all_tasks()

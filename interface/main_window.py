@@ -275,6 +275,8 @@ class ZetroMainWindow(QMainWindow):
         self.tasks_screen.resume_requested.connect(self._on_task_resume)
         self.tasks_screen.cancel_requested.connect(self._on_task_cancel)
         self.tasks_screen.retry_requested.connect(self._on_task_retry)
+        self.tasks_screen.delete_requested.connect(self._on_task_delete)
+        self.tasks_screen.clear_history_requested.connect(self._on_task_clear_history)
         self.tasks_screen.approval_decided.connect(self._on_task_approval_decided)
         self.tasks_screen.status_notice.connect(
             lambda msg: self.footer_center.setText(f"STATUS: {msg}")
@@ -795,6 +797,30 @@ class ZetroMainWindow(QMainWindow):
         )
         self.tasks_screen.refresh(select_task_id=new_rec.id)
         self._execute_query(new_rec.original_request, task_id=new_rec.id)
+
+    def _on_task_delete(self, task_id: str) -> None:
+        if self._task_manager is None:
+            return
+        if self._active_task_id == task_id and self._thread is not None:
+            if self._active_cancel_event is not None:
+                self._active_cancel_event.set()
+            self.footer_center.setText(
+                f"STATUS: CANCELLED RUNNING TASK {task_id}; CLICK DELETE AGAIN ONCE STOPPED"
+            )
+            return
+        if self._task_manager.delete_task(task_id):
+            self.tasks_screen.refresh()
+            self.footer_center.setText(f"STATUS: DELETED TASK {task_id}")
+
+    def _on_task_clear_history(self) -> None:
+        if self._task_manager is None:
+            return
+        if self._thread is not None:
+            self.footer_center.setText("STATUS: WAIT FOR RUNNING TASK TO FINISH BEFORE CLEARING")
+            return
+        removed = self._task_manager.clear_all_tasks()
+        self.tasks_screen.refresh()
+        self.footer_center.setText(f"STATUS: CLEARED {removed} TASK RECORD(S)")
 
     @Slot(str)
     def _on_worker_approval_requested(self, task_id: str) -> None:
