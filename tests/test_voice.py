@@ -267,9 +267,16 @@ def test_gui_ptt_continuous_listening_gemini_ollama_and_tts(
     window._on_continuous_cycle()
     mock_recorder.start.assert_not_called()
 
-    # Continuous listening waits while user is speaking, then executes after 3s silence
+    # Continuous listening stays open without false triggers when no speech yet
     mock_tts.is_speaking = False
     mock_recorder.is_recording = True
+    mock_recorder.has_speech = False
+    mock_recorder.recording_duration.return_value = 10.0
+    with patch.object(window, "_start_transcription") as mock_transcribe:
+        window._on_continuous_cycle()
+        mock_transcribe.assert_not_called()
+
+    # Continuous listening waits while user is speaking, then executes after 3s silence
     mock_recorder.has_speech = True
     mock_recorder.silence_duration.return_value = 1.5
     mock_recorder.recording_duration.return_value = 5.0
@@ -281,6 +288,12 @@ def test_gui_ptt_continuous_listening_gemini_ollama_and_tts(
         mock_recorder.stop.return_value = np.ones(8000, dtype=np.float32) * 0.1
         window._on_continuous_cycle()
         mock_transcribe.assert_called_once()  # Executed after 3s silence
+
+    # After TTS finishes, continuous listening automatically resumes
+    mock_recorder.is_recording = False
+    mock_recorder.start.reset_mock()
+    window._on_continuous_cycle()
+    mock_recorder.start.assert_called_once()
 
     window._stop_continuous_listening()
     assert window._voice.continuous_listening_enabled is False

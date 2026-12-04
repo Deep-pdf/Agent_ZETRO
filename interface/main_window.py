@@ -783,7 +783,7 @@ class ZetroMainWindow(QMainWindow):
                 self.terminal_screen.append_system_message(str(exc), is_error=True)
             return
 
-        # Recording is active: check speech/silence state
+        # Recording is active: wait for speech, then wait for 3s silence after speech ends
         if self._recorder.has_speech:
             self.terminal_screen.voice_status_label.setText("VOICE: SPEAKING DETECTED...")
             if (
@@ -794,11 +794,8 @@ class ZetroMainWindow(QMainWindow):
                 audio = self._recorder.stop()
                 self.terminal_screen.waveform.set_active(False)
                 self._start_transcription(audio)
-        elif self._recorder.recording_duration() >= 3.0:
-            self._level_timer.stop()
-            audio = self._recorder.stop()
-            self.terminal_screen.waveform.set_active(False)
-            self._start_transcription(audio)
+        else:
+            self.terminal_screen.voice_status_label.setText("LISTENING ACTIVE")
 
     def _speak_response(self, response: ProviderResponse) -> None:
         """Speak the final AI response locally if TTS is enabled and unmuted."""

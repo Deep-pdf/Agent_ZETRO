@@ -11,7 +11,7 @@ import numpy as np
 import sounddevice as sd
 
 SAMPLE_RATE = 16000
-DEFAULT_SPEECH_RMS_THRESHOLD = 0.004
+DEFAULT_SPEECH_RMS_THRESHOLD = 0.0035
 
 
 class AudioError(Exception):
@@ -81,7 +81,7 @@ def _resample_to_16k(audio: np.ndarray, orig_rate: int) -> np.ndarray:
 
 
 class AudioRecorder:
-    """Captures mono float32 audio into memory with speech/silence tracking."""
+    """Captures mono float32 audio into memory with adaptive VAD & silence tracking."""
 
     def __init__(
         self,
@@ -91,7 +91,8 @@ class AudioRecorder:
     ) -> None:
         self._target_samplerate = samplerate
         self._active_samplerate = samplerate
-        self._speech_threshold = speech_threshold
+        self._base_threshold = speech_threshold
+        self._active_threshold = speech_threshold
         self._level_callback = level_callback
         self._lock = threading.Lock()
         self._frames: list[np.ndarray] = []
@@ -102,6 +103,8 @@ class AudioRecorder:
         self._start_time: float = 0.0
         self._last_speech_time: float = 0.0
         self._speech_detected: bool = False
+        self._calibration_rms: list[float] = []
+        self._calibrated: bool = False
 
     @property
     def is_recording(self) -> bool:
@@ -136,14 +139,36 @@ class AudioRecorder:
         if not self._recording:
             return
         chunk = indata[:, 0].copy()
+        now = time.monotonic()
         with self._lock:
             self._frames.append(chunk)
+            # While waiting for speech, keep a rolling ~2s pre-speech window so memory stays bounded.
+            if not self._speech_detected:
+                max_pre_samples = self._active_samplerate * 2
+                total = sum(f.size for f in self._frames)
+                while total > max_pre_samples and len(self._frames) > 1:
+                    removed = self._frames.pop(0)
+                    total -= removed.size
+
         if chunk.size > 0:
             rms = float(np.sqrt(np.mean(np.square(chunk))))
-            self.current_level = min(1.0, rms * 10.0)
-            if rms >= self._speech_threshold:
+            self.current_level = min(1.0, rms * 12.0)
+
+            # Calibrate room noise floor during the first 0.35s before speech detection.
+            if not self._calibrated:
+                self._calibration_rms.append(rms)
+                if now - self._start_time >= 0.35:
+                    noise_floor = float(np.median(self._calibration_rms))
+                    self._active_threshold = max(
+                        self._base_threshold,
+                        min(0.025, noise_floor * 2.2),
+                    )
+                    self._calibrated = True
+
+            if rms >= self._active_threshold:
                 self._speech_detected = True
-                self._last_speech_time = time.monotonic()
+                self._last_speech_time = now
+
             if self._level_callback is not None:
                 self._level_callback(self.current_level)
 
@@ -166,6 +191,9 @@ class AudioRecorder:
         self._start_time = now
         self._last_speech_time = now
         self._speech_detected = False
+        self._calibration_rms.clear()
+        self._calibrated = False
+        self._active_threshold = self._base_threshold
         self.current_level = 0.0
 
         # Try 16kHz first; fall back to device's native sample rate if needed.
