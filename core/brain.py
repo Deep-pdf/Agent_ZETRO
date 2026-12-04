@@ -61,6 +61,11 @@ class ZetroBrain:
         """Return the attached MemoryManager, if configured."""
         return self._memory
 
+    @property
+    def router(self) -> AIRouter:
+        """Return the active AIRouter."""
+        return self._router
+
     def switch_provider(self, mode: str) -> str:
         """Switch between configured AI providers."""
         provider = self._router.switch_provider(mode)

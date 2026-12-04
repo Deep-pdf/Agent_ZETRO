@@ -24,16 +24,18 @@ from voice.stt import LocalSTT, STTError, TranscriptionResult
 from voice.tts import LocalTTS, TTSError
 
 if TYPE_CHECKING:
+    from tasks.executor import TaskExecutor
     from tasks.manager import TaskManager
 
 
 class ChatWorker(QObject):
-    """Executes `ZetroBrain.ask()` on a worker thread with optional task tracking."""
+    """Executes `ZetroBrain.ask()` or `TaskExecutor.execute()` on a worker thread."""
 
     finished = Signal(object)
     error = Signal(str)
     cancelled = Signal(str)
     task_updated = Signal(str)
+    approval_requested = Signal(str)
 
     def __init__(
         self,
@@ -42,6 +44,7 @@ class ChatWorker(QObject):
         task_manager: TaskManager | None = None,
         task_id: str | None = None,
         cancel_event: threading.Event | None = None,
+        task_executor: TaskExecutor | None = None,
     ) -> None:
         super().__init__()
         self._brain = brain
@@ -49,15 +52,33 @@ class ChatWorker(QObject):
         self._task_manager = task_manager
         self._task_id = task_id
         self._cancel_event = cancel_event or threading.Event()
+        self._task_executor = task_executor
 
     def _is_cancelled(self) -> bool:
         return self._cancel_event.is_set()
 
     @Slot()
     def run(self) -> None:
-        """Run the AI request and update task lifecycle events."""
+        """Run the AI request or real TaskExecutor pipeline."""
         tm = self._task_manager
         tid = self._task_id
+
+        if self._task_executor is not None and tid is not None:
+            outcome = self._task_executor.execute(
+                task_id=tid,
+                request_text=self._message,
+                cancel_event=self._cancel_event,
+                on_update=self.task_updated.emit,
+                on_approval_requested=self.approval_requested.emit,
+            )
+            if outcome.status == TaskStatus.CANCELLED:
+                self.cancelled.emit(tid)
+            elif outcome.status == TaskStatus.FAILED:
+                self.error.emit(outcome.error or "Task execution failed.")
+            elif outcome.response is not None:
+                self.finished.emit(outcome.response)
+            return
+
         actions: list[str] = []
 
         if tm is not None and tid is not None:

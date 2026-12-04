@@ -44,8 +44,11 @@ from interface.tasks_screen import TasksScreen
 from interface.theme import ThemeConfig, build_stylesheet
 from interface.worker import ChatWorker, DiscoveryWorker, TTSWorker, TranscriptionWorker
 from providers.base_provider import ProviderError, ProviderResponse
+from security.permissions import PermissionManager
+from tasks.executor import TaskExecutor
 from tasks.manager import TaskManager, is_actionable_task
 from tasks.models import TaskStatus
+from tools.builtin_tools import create_default_registry
 from voice.audio import AudioError, AudioRecorder
 from voice.config import VoiceSettings
 from voice.stt import LocalSTT, TranscriptionResult
@@ -81,6 +84,7 @@ class ZetroMainWindow(QMainWindow):
         theme: ThemeConfig | None = None,
         voice_settings: VoiceSettings | None = None,
         task_manager: TaskManager | None = None,
+        task_executor: TaskExecutor | None = None,
         stt: LocalSTT | None = None,
         tts: LocalTTS | None = None,
         recorder: AudioRecorder | None = None,
@@ -94,6 +98,21 @@ class ZetroMainWindow(QMainWindow):
         self._theme = theme if theme is not None else ThemeConfig()
         self._voice = voice_settings if voice_settings is not None else VoiceSettings()
         self._task_manager = task_manager
+        if task_executor is not None:
+            self._task_executor: TaskExecutor | None = task_executor
+        elif task_manager is not None:
+            self._task_executor = TaskExecutor(
+                router=brain.router,
+                task_manager=task_manager,
+                tool_registry=create_default_registry(),
+                permission_manager=PermissionManager(
+                    allowed_dirs=settings.allowed_dirs,
+                    require_confirmation=settings.require_confirmation,
+                ),
+                memory_manager=brain.memory_manager,
+            )
+        else:
+            self._task_executor = None
         self._active_task_id: str | None = None
         self._active_cancel_event: threading.Event | None = None
         self._stt = stt if stt is not None else LocalSTT(model_size=self._voice.stt_model)
@@ -380,6 +399,8 @@ class ZetroMainWindow(QMainWindow):
             chosen = installed[0]
             self._settings = replace(self._settings, ollama_model=chosen)
             self._brain.update_router(AIRouter(self._settings))
+            if self._task_executor is not None:
+                self._task_executor.update_router(self._brain.router)
             save_user_preferences(self._settings)
             self.settings_screen.sync_from_settings(self._settings)
             updated_ollama = ProviderStatus(
@@ -572,6 +593,8 @@ class ZetroMainWindow(QMainWindow):
             self._settings = replace(self._settings, openai_model=cleaned)
 
         self._brain.update_router(AIRouter(self._settings))
+        if self._task_executor is not None:
+            self._task_executor.update_router(self._brain.router)
         save_user_preferences(self._settings)
         self.settings_screen.sync_from_settings(self._settings)
         self._sync_status_displays()
@@ -608,6 +631,8 @@ class ZetroMainWindow(QMainWindow):
             new_router = AIRouter(new_settings)
             self._settings = new_settings
             self._brain.update_router(new_router)
+            if self._task_executor is not None:
+                self._task_executor.update_router(new_router)
             save_user_preferences(self._settings)
             self._populate_provider_and_model_controls()
             self._sync_status_displays()
@@ -675,11 +700,13 @@ class ZetroMainWindow(QMainWindow):
             task_manager=self._task_manager,
             task_id=task_id,
             cancel_event=cancel_event,
+            task_executor=self._task_executor,
         )
         worker.moveToThread(thread)
 
         thread.started.connect(worker.run)
         worker.task_updated.connect(lambda tid: self.tasks_screen.refresh(select_task_id=tid))
+        worker.approval_requested.connect(self._on_worker_approval_requested)
         worker.finished.connect(self._on_worker_finished)
         worker.error.connect(self._on_worker_error)
         worker.cancelled.connect(self._on_worker_cancelled)
@@ -757,14 +784,24 @@ class ZetroMainWindow(QMainWindow):
         self.tasks_screen.refresh(select_task_id=new_rec.id)
         self._execute_query(new_rec.original_request, task_id=new_rec.id)
 
+    def _on_worker_approval_requested(self, task_id: str) -> None:
+        self.tasks_screen.refresh(select_task_id=task_id)
+        self.terminal_screen.append_system_message(
+            f"Task {task_id} requires approval in [ TASKS ] before continuing.",
+            is_error=False,
+        )
+        self.footer_center.setText(f"STATUS: TASK {task_id} WAITING FOR APPROVAL")
+
     def _on_task_approval_decided(self, approval_id: int, approved: bool) -> None:
         if self._task_manager is None:
             return
         res = self._task_manager.resolve_approval(approval_id, approved)
+        if self._task_executor is not None:
+            self._task_executor.approval_coordinator.resolve(approval_id, approved)
         if res is not None:
-            if not approved:
+            if not approved and self._task_executor is None:
                 self._task_manager.cancel_task(res.task_id)
-            else:
+            elif approved and self._task_executor is None:
                 self._task_manager.transition(
                     res.task_id,
                     TaskStatus.QUEUED,

@@ -343,10 +343,12 @@ class TasksScreen(QWidget):
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(0)
 
-        # Button enable states
+        # Button enable states (honest about Phase 8 executor capabilities)
         is_active = task.status in TaskStatus.ACTIVE_SET
-        self.pause_button.setEnabled(task.status in (TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.PLANNING))
-        self.resume_button.setEnabled(task.status == TaskStatus.PAUSED)
+        self.pause_button.setEnabled(False)
+        self.pause_button.setToolTip("Mid-execution pause is not supported in Phase 8.")
+        self.resume_button.setEnabled(False)
+        self.resume_button.setToolTip("Mid-execution resume is not supported in Phase 8.")
         self.cancel_button.setEnabled(is_active)
         self.retry_button.setEnabled(
             task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.INTERRUPTED)
