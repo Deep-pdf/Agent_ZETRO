@@ -114,11 +114,24 @@ class TaskExecutor:
 
     def _build_planner_system_prompt(self) -> str:
         tools_desc = self._tools.describe_for_prompt()
-        approved = ", ".join(str(d) for d in self._permissions.allowed_dirs)
         downloads_dir = str(resolve_windows_downloads_dir())
+        if self._permissions.is_global_scope:
+            idx = self._permissions.get_filesystem_index()
+            drives_str = ", ".join(f"{d.root} ({d.status})" for d in idx.drives)
+            folders_str = ", ".join(f"{k}={v}" for k, v in idx.user_folders.items())
+            scope_block = (
+                "Permission Mode: FULL CONTROL — GLOBAL FILESYSTEM ACCESS\n"
+                f"Discovered drives: {drives_str}\n"
+                f"Current user folders: {folders_str}\n"
+            )
+            rule_5 = "5. Never request shell commands; operate within OS-accessible paths and avoid protected Windows system folders or secrets.\n"
+        else:
+            approved = ", ".join(str(d) for d in self._permissions.allowed_dirs)
+            scope_block = f"Approved directories: {approved}\n"
+            rule_5 = "5. Never request shell commands or paths outside approved directories.\n"
         return (
             "You are ZETRO, a careful Windows 10 desktop AI agent.\n"
-            f"Approved directories: {approved}\n"
+            f"{scope_block}"
             f"User Downloads directory: {downloads_dir}\n"
             "You have access ONLY to these safe registered tools:\n"
             f"{tools_desc}\n\n"
@@ -129,7 +142,7 @@ class TaskExecutor:
             "3. When you have enough information to answer the user factually, respond:\n"
             '   {"action": "final_answer", "answer": "<your factual response>", "thought": "<short reason>"}\n'
             "4. Never invent tool outputs, file contents, or actions you did not perform.\n"
-            "5. Never request shell commands or paths outside approved directories.\n"
+            f"{rule_5}"
             "6. If a tool fails due to permissions or missing parent directories, report that failure honestly in final_answer.\n"
         )
 

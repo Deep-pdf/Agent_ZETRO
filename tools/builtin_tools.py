@@ -3,32 +3,16 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import fnmatch
+import os
 import platform
+import shutil
 import sys
 
 from security.permissions import FileOperation, PermissionManager
 from tools.registry import ToolParameter, ToolRegistry, ToolResult, ToolSpec
+from tools.search_service import SEARCHABLE_TEXT_EXTENSIONS, search_filesystem
 
-SUPPORTED_TEXT_EXTENSIONS: frozenset[str] = frozenset(
-    {
-        ".txt",
-        ".md",
-        ".py",
-        ".json",
-        ".yaml",
-        ".yml",
-        ".toml",
-        ".ini",
-        ".csv",
-        ".log",
-        ".html",
-        ".css",
-        ".js",
-        ".ts",
-        ".example",
-    }
-)
+SUPPORTED_TEXT_EXTENSIONS: frozenset[str] = SEARCHABLE_TEXT_EXTENSIONS
 
 
 def _tool_list_directory(
@@ -42,7 +26,14 @@ def _tool_list_directory(
         return ToolResult(success=False, error=f"Not a directory: {target}")
 
     entries: list[dict[str, str]] = []
-    for child in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))[:150]:
+    try:
+        children = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))[:150]
+    except PermissionError as exc:
+        return ToolResult(success=False, error=f"OS access denied listing '{target}': {exc}")
+    except OSError as exc:
+        return ToolResult(success=False, error=f"Failed to list '{target}': {exc}")
+
+    for child in children:
         if child.is_symlink():
             continue
         entries.append(
@@ -56,30 +47,32 @@ def _tool_list_directory(
 
 def _tool_search_files(
     permission_manager: PermissionManager,
-    pattern: str,
+    pattern: str = "*",
     directory: str = ".",
+    extensions: str = "",
+    content_query: str = "",
 ) -> ToolResult:
-    if not pattern.strip():
-        return ToolResult(success=False, error="Search pattern cannot be empty.")
-    target = permission_manager.validate_path(directory)
-    if not target.is_dir():
-        return ToolResult(success=False, error=f"Not a directory: {target}")
-
-    matches: list[str] = []
-    pat = pattern.strip()
-    for item in target.rglob("*"):
-        if item.is_symlink():
-            continue
-        if any(part in {".venv", ".git", "__pycache__"} for part in item.parts):
-            continue
-        if fnmatch.fnmatch(item.name.lower(), pat.lower()):
-            matches.append(str(item))
-            if len(matches) >= 100:
-                break
-
+    if not pattern.strip() and not content_query.strip() and not extensions.strip():
+        return ToolResult(success=False, error="Search pattern, extensions, or content_query is required.")
+    summary = search_filesystem(
+        permission_manager=permission_manager,
+        pattern=pattern or "*",
+        directory=directory,
+        extensions=extensions,
+        content_query=content_query,
+    )
     return ToolResult(
         success=True,
-        output={"directory": str(target), "pattern": pat, "matches": matches},
+        output={
+            "directory": directory,
+            "pattern": pattern,
+            "matches": list(summary.matches),
+            "directories_scanned": summary.directories_scanned,
+            "files_scanned": summary.files_scanned,
+            "inaccessible_skipped": summary.inaccessible_skipped,
+            "truncated": summary.truncated,
+            "roots_searched": list(summary.roots_searched),
+        },
     )
 
 
@@ -167,6 +160,8 @@ def _tool_create_text_file(
 
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
+    if not target.is_file():
+        return ToolResult(success=False, error=f"File creation could not be verified at '{target}'.")
     return ToolResult(
         success=True,
         output={"path": str(target), "bytes_written": len(content.encode("utf-8"))},
@@ -174,17 +169,93 @@ def _tool_create_text_file(
     )
 
 
-def _tool_get_system_info(permission_manager: PermissionManager) -> ToolResult:
+def _tool_edit_text_file(
+    permission_manager: PermissionManager,
+    path: str,
+    target_text: str,
+    replacement_text: str,
+) -> ToolResult:
+    target = permission_manager.validate_path(path)
+    if not target.is_file():
+        return ToolResult(success=False, error=f"File not found: {target}")
+    suffix = target.suffix.lower()
+    if suffix and suffix not in SUPPORTED_TEXT_EXTENSIONS:
+        return ToolResult(success=False, error=f"Unsupported file extension '{suffix}'.")
+
+    original = target.read_text(encoding="utf-8")
+    if target_text not in original:
+        return ToolResult(success=False, error=f"Target text not found in '{target}'.")
+    updated = original.replace(target_text, replacement_text, 1)
+    target.write_text(updated, encoding="utf-8")
+    if target.read_text(encoding="utf-8") != updated:
+        return ToolResult(success=False, error=f"Edit verification failed for '{target}'.")
     return ToolResult(
         success=True,
-        output={
-            "os": f"{platform.system()} {platform.release()}",
-            "version": platform.version(),
-            "machine": platform.machine(),
-            "python": sys.version.split()[0],
-            "approved_dirs": [str(d) for d in permission_manager.allowed_dirs],
-        },
+        output={"path": str(target), "edited": True},
+        files_changed=(str(target),),
     )
+
+
+def _tool_move_path(
+    permission_manager: PermissionManager,
+    source: str,
+    destination: str,
+    overwrite: bool = False,
+) -> ToolResult:
+    src = permission_manager.validate_path(source)
+    dst = permission_manager.validate_path(destination)
+    if not src.exists():
+        return ToolResult(success=False, error=f"Source does not exist: {src}")
+    if dst.exists() and not overwrite:
+        return ToolResult(success=False, error=f"Destination already exists: {dst}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src), str(dst))
+    if not dst.exists() or src.exists():
+        return ToolResult(success=False, error=f"Move verification failed: '{src}' -> '{dst}'.")
+    return ToolResult(
+        success=True,
+        output={"source": str(src), "destination": str(dst), "moved": True},
+        files_changed=(str(dst),),
+    )
+
+
+def _tool_delete_file(
+    permission_manager: PermissionManager,
+    path: str,
+) -> ToolResult:
+    target = permission_manager.validate_path(path)
+    if not target.exists():
+        return ToolResult(success=False, error=f"File not found: {target}")
+    if target.is_dir():
+        return ToolResult(success=False, error=f"Refusing to delete directory with delete_file: {target}")
+    os.remove(target)
+    if target.exists():
+        return ToolResult(success=False, error=f"File deletion could not be verified: {target}")
+    return ToolResult(
+        success=True,
+        output={"path": str(target), "deleted": True},
+        files_changed=(str(target),),
+    )
+
+
+def _tool_get_system_info(permission_manager: PermissionManager) -> ToolResult:
+    info: dict[str, object] = {
+        "os": f"{platform.system()} {platform.release()}",
+        "version": platform.version(),
+        "machine": platform.machine(),
+        "python": sys.version.split()[0],
+        "permission_mode": permission_manager.mode,
+        "global_scope": permission_manager.is_global_scope,
+        "approved_dirs": [str(d) for d in permission_manager.allowed_dirs],
+    }
+    if permission_manager.is_global_scope:
+        idx = permission_manager.get_filesystem_index(refresh=True)
+        info["discovered_drives"] = [
+            {"root": d.root, "type": d.drive_type, "status": d.status}
+            for d in idx.drives
+        ]
+        info["user_folders"] = {k: str(v) for k, v in idx.user_folders.items()}
+    return ToolResult(success=True, output=info)
 
 
 def _tool_get_datetime(permission_manager: PermissionManager) -> ToolResult:
@@ -219,10 +290,12 @@ def create_default_registry() -> ToolRegistry:
     registry.register(
         ToolSpec(
             name="search_files",
-            description="Search filenames matching a glob pattern in an approved directory.",
+            description="Search filenames and optional text content in a directory or globally ('*') in FULL CONTROL mode.",
             parameters=(
-                ToolParameter("pattern", str, required=True, description="Filename pattern e.g. *.py"),
-                ToolParameter("directory", str, required=False, description="Root directory", default="."),
+                ToolParameter("pattern", str, required=False, description="Filename pattern e.g. *.py", default="*"),
+                ToolParameter("directory", str, required=False, description="Root directory or '*' for global", default="."),
+                ToolParameter("extensions", str, required=False, description="Comma-separated extensions e.g. .py,.txt", default=""),
+                ToolParameter("content_query", str, required=False, description="Optional text to search inside files", default=""),
             ),
             operation_type=FileOperation.LIST,
             path_arg_name="directory",
@@ -257,7 +330,7 @@ def create_default_registry() -> ToolRegistry:
     registry.register(
         ToolSpec(
             name="create_text_file",
-            description="Create a new text file (or overwrite if approved) in an approved location.",
+            description="Create a new text file (or overwrite if approved).",
             parameters=(
                 ToolParameter("path", str, required=True, description="Target file path"),
                 ToolParameter("content", str, required=True, description="Text content to write"),
@@ -266,6 +339,46 @@ def create_default_registry() -> ToolRegistry:
             operation_type=FileOperation.CREATE_FILE,
             path_arg_name="path",
             handler=_tool_create_text_file,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="edit_text_file",
+            description="Edit an existing supported text file by replacing target_text with replacement_text.",
+            parameters=(
+                ToolParameter("path", str, required=True, description="Target file path"),
+                ToolParameter("target_text", str, required=True, description="Exact existing text to replace"),
+                ToolParameter("replacement_text", str, required=True, description="Replacement text"),
+            ),
+            operation_type=FileOperation.MODIFY,
+            path_arg_name="path",
+            handler=_tool_edit_text_file,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="move_path",
+            description="Move or rename a file or directory.",
+            parameters=(
+                ToolParameter("source", str, required=True, description="Existing source path"),
+                ToolParameter("destination", str, required=True, description="New destination path"),
+                ToolParameter("overwrite", bool, required=False, description="Allow overwrite", default=False),
+            ),
+            operation_type=FileOperation.MOVE,
+            path_arg_name="source",
+            handler=_tool_move_path,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="delete_file",
+            description="Delete a single file (never deletes directories).",
+            parameters=(
+                ToolParameter("path", str, required=True, description="File path to delete"),
+            ),
+            operation_type=FileOperation.DELETE,
+            path_arg_name="path",
+            handler=_tool_delete_file,
         )
     )
     registry.register(

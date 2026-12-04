@@ -73,7 +73,7 @@ def test_tool_registry_validation_and_all_seven_builtin_tools(tmp_path: Path) ->
     pm = PermissionManager(allowed_dirs=[workspace])
     registry = create_default_registry()
 
-    assert len(registry.list_specs()) == 7
+    assert len(registry.list_specs()) >= 7
 
     # Validation errors
     bad_type = registry.execute("read_file", {"path": 123}, pm)

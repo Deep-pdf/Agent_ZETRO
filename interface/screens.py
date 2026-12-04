@@ -972,7 +972,11 @@ class SettingsScreen(QWidget):
         form.addRow(perm_header)
 
         self.perm_mode_combo = QComboBox()
-        self.perm_mode_combo.addItems(list(PermissionMode.ALL_MODES))
+        for mode_id in PermissionMode.ALL_MODES:
+            self.perm_mode_combo.addItem(
+                PermissionMode.DISPLAY_LABELS.get(mode_id, mode_id),
+                userData=mode_id,
+            )
         self.perm_mode_combo.currentTextChanged.connect(self._on_perm_mode_changed)
         form.addRow("PERMISSION MODE:", self.perm_mode_combo)
 
@@ -980,6 +984,22 @@ class SettingsScreen(QWidget):
         self.perm_mode_desc.setWordWrap(True)
         self.perm_mode_desc.setObjectName("HeaderSubtitle")
         form.addRow("MODE POLICY:", self.perm_mode_desc)
+
+        self.discovered_drives_list = QListWidget()
+        self.discovered_drives_list.setMaximumHeight(110)
+        form.addRow("DISCOVERED DRIVES:", self.discovered_drives_list)
+
+        self.refresh_drives_button = QPushButton("[ REFRESH DRIVES ]")
+        self.refresh_drives_button.clicked.connect(self._on_refresh_drives)
+        os_note = QLabel(
+            "OS SECURITY: ZETRO USES CURRENT LOGGED-IN USER PERMISSIONS AND CANNOT OVERRIDE OS SECURITY."
+        )
+        os_note.setWordWrap(True)
+        os_note.setObjectName("HeaderSubtitle")
+        drive_row = QHBoxLayout()
+        drive_row.addWidget(self.refresh_drives_button)
+        drive_row.addWidget(os_note, stretch=1)
+        form.addRow("GLOBAL SCOPE:", drive_row)
 
         self.approved_dirs_list = QListWidget()
         self.approved_dirs_list.setMaximumHeight(110)
@@ -1031,8 +1051,9 @@ class SettingsScreen(QWidget):
         self.ollama_model_input.setText(settings.ollama_model)
 
     def refresh_permissions_ui(self) -> None:
-        """Refresh permission mode description, approved directories, and audit log."""
-        mode = self.perm_mode_combo.currentText()
+        """Refresh permission mode description, discovered drives, approved directories, and audit log."""
+        raw_mode = self.perm_mode_combo.currentData() or self.perm_mode_combo.currentText()
+        mode = PermissionMode.normalize(str(raw_mode))
         self.perm_mode_desc.setText(PermissionMode.DESCRIPTIONS.get(mode, ""))
 
         if self._permissions is None:
@@ -1041,16 +1062,35 @@ class SettingsScreen(QWidget):
                 self.add_dir_button,
                 self.remove_dir_button,
                 self.revoke_button,
+                self.refresh_drives_button,
             ):
                 w.setEnabled(False)
             return
 
         self.perm_mode_combo.blockSignals(True)
-        idx = self.perm_mode_combo.findText(self._permissions.mode)
+        idx = self.perm_mode_combo.findData(self._permissions.mode)
+        if idx < 0:
+            idx = self.perm_mode_combo.findText(self._permissions.mode)
         if idx >= 0:
             self.perm_mode_combo.setCurrentIndex(idx)
         self.perm_mode_combo.blockSignals(False)
         self.perm_mode_desc.setText(PermissionMode.DESCRIPTIONS.get(self._permissions.mode, ""))
+
+        self.discovered_drives_list.clear()
+        if self._permissions.is_global_scope:
+            self.refresh_drives_button.setEnabled(True)
+            fs_idx = self._permissions.get_filesystem_index(refresh=False)
+            for drv in fs_idx.drives:
+                self.discovered_drives_list.addItem(
+                    f"[{drv.status.upper()}] {drv.root} ({drv.drive_type}) — {drv.detail}"
+                )
+            for label, folder in fs_idx.user_folders.items():
+                self.discovered_drives_list.addItem(f"[USER FOLDER] {label}: {folder}")
+        else:
+            self.refresh_drives_button.setEnabled(False)
+            self.discovered_drives_list.addItem(
+                "Allowlist mode active. Switch to FULL CONTROL — GLOBAL FILESYSTEM ACCESS to view all drives."
+            )
 
         self.approved_dirs_list.clear()
         for d in self._permissions.allowed_dirs:
@@ -1062,6 +1102,12 @@ class SettingsScreen(QWidget):
             for e in entries
         ]
         self.perm_log_view.setPlainText("\n".join(lines) if lines else "No permission events recorded yet.")
+
+    def _on_refresh_drives(self) -> None:
+        if self._permissions is None:
+            return
+        self._permissions.refresh_filesystem_index()
+        self.refresh_permissions_ui()
 
     def _on_perm_mode_changed(self, mode: str) -> None:
         if self._permissions is None:

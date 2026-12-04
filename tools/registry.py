@@ -153,14 +153,35 @@ class ToolRegistry:
         if spec.operation_type != FileOperation.NONE and spec.path_arg_name:
             raw_path = args.get(spec.path_arg_name)
             if isinstance(raw_path, str):
+                if spec.name == "search_files" and raw_path.strip() in {"*", "GLOBAL", "global"}:
+                    if not permission_manager.is_global_scope:
+                        return PermissionCheckResult(
+                            valid=False,
+                            needs_approval=False,
+                            operation=spec.operation_type,
+                            target_path=raw_path,
+                            error="Global drive search requires FULL CONTROL mode.",
+                        )
+                else:
+                    try:
+                        resolved_path = permission_manager.validate_path(raw_path)
+                    except PermissionErrorDetail as exc:
+                        return PermissionCheckResult(
+                            valid=False,
+                            needs_approval=False,
+                            operation=spec.operation_type,
+                            target_path=raw_path,
+                            error=str(exc),
+                        )
+            if spec.name == "move_path" and isinstance(args.get("destination"), str):
                 try:
-                    resolved_path = permission_manager.validate_path(raw_path)
+                    permission_manager.validate_path(args["destination"])
                 except PermissionErrorDetail as exc:
                     return PermissionCheckResult(
                         valid=False,
                         needs_approval=False,
                         operation=spec.operation_type,
-                        target_path=raw_path,
+                        target_path=args["destination"],
                         error=str(exc),
                     )
 

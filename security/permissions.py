@@ -12,6 +12,14 @@ import stat
 import threading
 from typing import Iterable
 
+from security.filesystem_index import (
+    DriveInfo,
+    DriveStatus,
+    FilesystemIndex,
+    build_filesystem_index,
+    resolve_user_downloads_dir,
+)
+
 
 class PermissionMode:
     """Supported filesystem permission modes."""
@@ -19,6 +27,7 @@ class PermissionMode:
     ASK_EVERY_TIME = "ASK EVERY TIME"
     PARTIAL_PERMISSION = "PARTIAL PERMISSION"
     FULL_CONTROL = "FULL CONTROL"
+    FULL_CONTROL_DISPLAY = "FULL CONTROL — GLOBAL FILESYSTEM ACCESS"
 
     ALL_MODES: tuple[str, ...] = (
         ASK_EVERY_TIME,
@@ -26,11 +35,24 @@ class PermissionMode:
         FULL_CONTROL,
     )
 
+    DISPLAY_LABELS: dict[str, str] = {
+        ASK_EVERY_TIME: ASK_EVERY_TIME,
+        PARTIAL_PERMISSION: PARTIAL_PERMISSION,
+        FULL_CONTROL: FULL_CONTROL_DISPLAY,
+    }
+
     DESCRIPTIONS: dict[str, str] = {
         ASK_EVERY_TIME: "Requires explicit approval before every filesystem read, list, create, modify, delete, or overwrite.",
-        PARTIAL_PERMISSION: "Allows listing, reading, creating directories, and creating new files; requires approval to modify, delete, move, or overwrite.",
-        FULL_CONTROL: "Allows normal filesystem operations inside approved directories without prompts; still blocks system folders and secrets.",
+        PARTIAL_PERMISSION: "Allows listing, reading, creating directories, and creating new files in approved directories; requires approval to modify, delete, move, or overwrite.",
+        FULL_CONTROL: "Global OS-user filesystem access across all accessible drives and user folders without ZETRO prompts; still respects Windows OS permissions (cannot elevate) and blocks protected system folders and secrets.",
     }
+
+    @classmethod
+    def normalize(cls, mode: str) -> str:
+        text = (mode or "").strip()
+        if text == cls.FULL_CONTROL_DISPLAY or text.upper().startswith("FULL CONTROL"):
+            return cls.FULL_CONTROL
+        return text
 
 
 class FileOperation:
@@ -64,7 +86,7 @@ class PermissionErrorDetail(PermissionError):
 
 def resolve_windows_downloads_dir() -> Path:
     """Resolve the current user's Windows Downloads directory."""
-    return (Path.home() / "Downloads").resolve()
+    return resolve_user_downloads_dir()
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
@@ -107,9 +129,11 @@ class PermissionManager:
             else (self._allowed_dirs[0] if self._allowed_dirs else Path.cwd().resolve())
         )
         self._require_confirmation = require_confirmation
-        self._mode = mode if mode in PermissionMode.ALL_MODES else PermissionMode.PARTIAL_PERMISSION
+        normalized = PermissionMode.normalize(mode)
+        self._mode = normalized if normalized in PermissionMode.ALL_MODES else PermissionMode.PARTIAL_PERMISSION
         self._policy_version = 1
         self._activity_log: deque[PermissionLogEntry] = deque(maxlen=200)
+        self._fs_index: FilesystemIndex | None = None
         self._logger = logging.getLogger("zetro.security.permissions")
 
     @staticmethod
@@ -142,13 +166,36 @@ class PermissionManager:
     def require_confirmation(self) -> bool:
         return self._require_confirmation
 
+    @property
+    def is_global_scope(self) -> bool:
+        with self._lock:
+            return self._mode == PermissionMode.FULL_CONTROL
+
+    def refresh_filesystem_index(self) -> FilesystemIndex:
+        """Dynamically re-scan OS drives and user profile folders."""
+        idx = build_filesystem_index()
+        with self._lock:
+            self._fs_index = idx
+        return idx
+
+    def get_filesystem_index(self, refresh: bool = False) -> FilesystemIndex:
+        """Return the cached filesystem index, or scan fresh if requested/unset."""
+        with self._lock:
+            cached = self._fs_index
+        if refresh or cached is None:
+            return self.refresh_filesystem_index()
+        return cached
+
     def set_mode(self, mode: str) -> None:
-        if mode not in PermissionMode.ALL_MODES:
+        normalized = PermissionMode.normalize(mode)
+        if normalized not in PermissionMode.ALL_MODES:
             raise ValueError(f"Unsupported permission mode: {mode}")
         with self._lock:
-            self._mode = mode
+            self._mode = normalized
             self._policy_version += 1
-        self.record_activity("policy", mode, "UPDATED", "Mode changed; active grants revoked")
+        if normalized == PermissionMode.FULL_CONTROL:
+            self.refresh_filesystem_index()
+        self.record_activity("policy", normalized, "UPDATED", "Mode changed; active grants revoked")
 
     def add_directory(self, path: Path) -> Path:
         resolved = Path(path).expanduser().resolve()
@@ -200,19 +247,25 @@ class PermissionManager:
         return False
 
     def validate_path(self, raw_path: str, base_dir: Path | None = None) -> Path:
-        """Resolve `raw_path` and verify it stays strictly within `allowed_dirs`."""
+        """Resolve `raw_path` and verify policy compliance (global in FULL CONTROL, allowlisted otherwise)."""
         if not raw_path or not raw_path.strip():
             raise PermissionErrorDetail("Path cannot be empty.")
 
         with self._lock:
+            mode = self._mode
             allowed_snapshot = tuple(self._allowed_dirs)
 
-        if not allowed_snapshot:
+        if mode != PermissionMode.FULL_CONTROL and not allowed_snapshot:
             raise PermissionErrorDetail("No approved directories are configured.")
 
         candidate = Path(raw_path.strip()).expanduser()
         if not candidate.is_absolute():
-            anchor = base_dir.resolve() if base_dir is not None else allowed_snapshot[0]
+            if base_dir is not None:
+                anchor = base_dir.resolve()
+            elif allowed_snapshot:
+                anchor = allowed_snapshot[0]
+            else:
+                anchor = self._base_dir
             candidate = anchor / candidate
 
         # Reject symlinks and Windows junctions anywhere along the path
@@ -248,6 +301,9 @@ class PermissionManager:
             raise PermissionErrorDetail(
                 f"Access denied: '{resolved.name}' is a protected configuration file / secret."
             )
+
+        if mode == PermissionMode.FULL_CONTROL:
+            return resolved
 
         for allowed in allowed_snapshot:
             try:

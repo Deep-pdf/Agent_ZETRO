@@ -17,6 +17,12 @@ from interface.approval_dialog import AuthorizationDialog
 from interface.screens import SettingsScreen
 from interface.theme import ThemeConfig
 from providers.base_provider import ProviderResponse
+from security.filesystem_index import (
+    DriveStatus,
+    discover_drives,
+    discover_user_folders,
+    probe_drive_status,
+)
 from security.permissions import (
     FileOperation,
     PermissionErrorDetail,
@@ -27,6 +33,7 @@ from tasks.executor import TaskExecutor
 from tasks.manager import TaskManager
 from tasks.models import TaskStatus
 from tools.builtin_tools import create_default_registry
+from tools.search_service import search_filesystem
 from voice.config import VoiceSettings
 
 
@@ -148,30 +155,31 @@ def test_tool_registry_enforces_permissions_centrally(tmp_path: Path) -> None:
 
 
 def test_blocks_traversal_unauthorized_and_protected_even_in_full_control(tmp_path: Path) -> None:
-    """Even FULL CONTROL cannot escape approved directories, touch .env, or touch Windows dirs."""
+    """Allowlist modes block outside paths; FULL CONTROL allows outside OS paths but still blocks .env and Windows dirs."""
     allowed = tmp_path / "workspace"
     allowed.mkdir()
     outside = tmp_path / "outside.txt"
-    outside.write_text("secret", encoding="utf-8")
+    outside.write_text("user_file", encoding="utf-8")
     env_file = allowed / ".env"
     env_file.write_text("API_KEY=123", encoding="utf-8")
 
-    pm = PermissionManager(allowed_dirs=(allowed,), mode=PermissionMode.FULL_CONTROL)
+    pm_partial = PermissionManager(allowed_dirs=(allowed,), mode=PermissionMode.PARTIAL_PERMISSION)
+    with pytest.raises(PermissionErrorDetail):
+        pm_partial.validate_path(str(allowed / ".." / "outside.txt"))
+    with pytest.raises(PermissionErrorDetail):
+        pm_partial.validate_path(str(outside))
+
+    pm_full = PermissionManager(allowed_dirs=(allowed,), mode=PermissionMode.FULL_CONTROL)
+    assert pm_full.validate_path(str(outside)) == outside.resolve()
 
     with pytest.raises(PermissionErrorDetail):
-        pm.validate_path(str(allowed / ".." / "outside.txt"))
-
-    with pytest.raises(PermissionErrorDetail):
-        pm.validate_path(str(outside))
-
-    with pytest.raises(PermissionErrorDetail):
-        pm.validate_path(str(env_file))
+        pm_full.validate_path(str(env_file))
 
     if sys.platform.startswith("win"):
         with pytest.raises(PermissionErrorDetail):
-            pm.validate_path(r"C:\Windows\System32\drivers\etc\hosts")
+            pm_full.validate_path(r"C:\Windows\System32\drivers\etc\hosts")
         with pytest.raises(PermissionErrorDetail):
-            pm.add_directory(Path(r"C:\Windows"))
+            pm_full.add_directory(Path(r"C:\Windows"))
 
 
 @pytest.mark.skipif(not sys.platform.startswith("win"), reason="Windows NTFS junction test")
@@ -303,12 +311,121 @@ def test_authorization_dialog_and_settings_ui(qapp, tmp_path: Path) -> None:
     emitted: list[bool] = []
     screen.permissions_changed.connect(lambda: emitted.append(True))
 
-    screen.perm_mode_combo.setCurrentText(PermissionMode.FULL_CONTROL)
+    screen.perm_mode_combo.setCurrentText(PermissionMode.FULL_CONTROL_DISPLAY)
     assert pm.mode == PermissionMode.FULL_CONTROL
     assert PermissionMode.DESCRIPTIONS[PermissionMode.FULL_CONTROL] in screen.perm_mode_desc.text()
+    assert screen.discovered_drives_list.count() >= 1
     assert len(emitted) >= 1
 
     screen.revoke_button.click()
     assert pm.mode == PermissionMode.ASK_EVERY_TIME
     assert pm.allowed_dirs == (tmp_path.resolve(),)
     assert screen.approved_dirs_list.count() == 1
+
+
+def test_full_control_global_crud_operations_outside_allowlist(tmp_path: Path) -> None:
+    """FULL CONTROL allows create, list, read, edit, overwrite, move, delete outside allowed_dirs."""
+    only_allowed = tmp_path / "only_allowed"
+    only_allowed.mkdir()
+    external_root = tmp_path / "external area"
+    external_root.mkdir()
+
+    pm = PermissionManager(allowed_dirs=(only_allowed,), mode=PermissionMode.FULL_CONTROL)
+    registry = create_default_registry()
+
+    folder = external_root / "yo yo"
+    r_dir = registry.execute("create_directory", {"path": str(folder)}, pm)
+    assert r_dir.success is True
+    assert folder.is_dir()
+
+    file_a = folder / "notes file.txt"
+    r_create = registry.execute("create_text_file", {"path": str(file_a), "content": "hello world"}, pm)
+    assert r_create.success is True
+    assert file_a.read_text(encoding="utf-8") == "hello world"
+
+    r_list = registry.execute("list_directory", {"path": str(folder)}, pm)
+    assert r_list.success is True
+    assert any(e["name"] == "notes file.txt" for e in r_list.output["entries"])
+
+    r_read = registry.execute("read_file", {"path": str(file_a)}, pm)
+    assert r_read.success is True
+    assert r_read.output["content"] == "hello world"
+
+    r_edit = registry.execute(
+        "edit_text_file",
+        {"path": str(file_a), "target_text": "world", "replacement_text": "ZETRO"},
+        pm,
+    )
+    assert r_edit.success is True
+    assert file_a.read_text(encoding="utf-8") == "hello ZETRO"
+
+    r_overwrite = registry.execute(
+        "create_text_file",
+        {"path": str(file_a), "content": "overwritten", "overwrite": True},
+        pm,
+    )
+    assert r_overwrite.success is True
+    assert file_a.read_text(encoding="utf-8") == "overwritten"
+
+    file_b = folder / "renamed notes.txt"
+    r_move = registry.execute(
+        "move_path",
+        {"source": str(file_a), "destination": str(file_b)},
+        pm,
+    )
+    assert r_move.success is True
+    assert file_b.is_file() and not file_a.exists()
+
+    r_del = registry.execute("delete_file", {"path": str(file_b)}, pm)
+    assert r_del.success is True
+    assert not file_b.exists()
+
+
+def test_dynamic_drive_and_user_folder_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify drive status classification (Accessible, Access denied, Disconnected) and user folders."""
+    drives = discover_drives()
+    assert len(drives) >= 1
+    folders = discover_user_folders()
+    assert "Home" in folders and "Downloads" in folders
+
+    disconnected = probe_drive_status(tmp_path / "missing_drive_z", drive_type="removable")
+    assert disconnected.status == DriveStatus.DISCONNECTED
+
+    def _raise_perm(path):
+        raise PermissionError("Access is denied")
+
+    monkeypatch.setattr(os, "scandir", _raise_perm)
+    denied = probe_drive_status(tmp_path, drive_type="fixed")
+    assert denied.status == DriveStatus.ACCESS_DENIED
+
+
+def test_incremental_search_service_filtering_secrets_and_cancellation(tmp_path: Path) -> None:
+    """Verify bounded incremental search, content search, secret skipping, and cancellation."""
+    root = tmp_path / "scan root"
+    root.mkdir()
+    sub = root / "nested folder"
+    sub.mkdir()
+    for idx in range(25):
+        (sub / f"doc_{idx}.txt").write_text(f"payload {idx}", encoding="utf-8")
+    (sub / "target_hit.md").write_text("needle in haystack", encoding="utf-8")
+    (sub / ".env").write_text("SECRET_TOKEN=needle", encoding="utf-8")
+    (sub / "credentials.json").write_text('{"api_key": "needle"}', encoding="utf-8")
+
+    pm = PermissionManager(allowed_dirs=(tmp_path,), mode=PermissionMode.FULL_CONTROL)
+    summary = search_filesystem(
+        pm,
+        pattern="*",
+        directory=str(root),
+        extensions=".md,.txt",
+        content_query="needle",
+        max_results=10,
+    )
+    assert summary.cancelled is False
+    assert any(m.endswith("target_hit.md") for m in summary.matches)
+    assert not any(".env" in m or "credentials.json" in m for m in summary.matches)
+
+    cancel_evt = threading.Event()
+    cancel_evt.set()
+    cancelled = search_filesystem(pm, pattern="*", directory=str(root), cancel_event=cancel_evt)
+    assert cancelled.cancelled is True
+
