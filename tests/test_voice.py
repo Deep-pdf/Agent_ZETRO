@@ -69,12 +69,14 @@ def test_audio_recorder_start_stop_in_memory_only() -> None:
     ):
         recorder = AudioRecorder()
         recorder.start()
+        recorder._calibrated = True
         assert recorder.is_recording is True
+        recorder._audio_callback(np.ones((160, 1), dtype=np.float32) * 0.2, 160, None, None)
         recorder._audio_callback(np.ones((160, 1), dtype=np.float32) * 0.2, 160, None, None)
         audio = recorder.stop()
 
     assert recorder.is_recording is False
-    assert audio.shape == (160,)
+    assert audio.shape == (320,)
     assert recorder.has_speech is True
     fake_stream.stop.assert_called_once()
     fake_stream.close.assert_called_once()

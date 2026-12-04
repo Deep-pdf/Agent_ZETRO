@@ -11,7 +11,7 @@ import numpy as np
 import sounddevice as sd
 
 SAMPLE_RATE = 16000
-DEFAULT_SPEECH_RMS_THRESHOLD = 0.0035
+DEFAULT_SPEECH_RMS_THRESHOLD = 0.010
 
 
 class AudioError(Exception):
@@ -105,6 +105,7 @@ class AudioRecorder:
         self._speech_detected: bool = False
         self._calibration_rms: list[float] = []
         self._calibrated: bool = False
+        self._consecutive_loud_chunks: int = 0
 
     @property
     def is_recording(self) -> bool:
@@ -154,20 +155,26 @@ class AudioRecorder:
             rms = float(np.sqrt(np.mean(np.square(chunk))))
             self.current_level = min(1.0, rms * 12.0)
 
-            # Calibrate room noise floor during the first 0.35s before speech detection.
+            # Calibrate room noise floor during the first 0.5s before speech detection.
             if not self._calibrated:
                 self._calibration_rms.append(rms)
-                if now - self._start_time >= 0.35:
-                    noise_floor = float(np.median(self._calibration_rms))
+                if now - self._start_time >= 0.5:
+                    noise_p90 = float(np.percentile(self._calibration_rms, 90))
                     self._active_threshold = max(
                         self._base_threshold,
-                        min(0.025, noise_floor * 2.2),
+                        min(0.04, noise_p90 * 2.5),
                     )
                     self._calibrated = True
+                return
 
             if rms >= self._active_threshold:
-                self._speech_detected = True
-                self._last_speech_time = now
+                self._consecutive_loud_chunks += 1
+                # Require 2+ consecutive loud chunks so single ambient blips don't reset 3s timer
+                if self._consecutive_loud_chunks >= 2:
+                    self._speech_detected = True
+                    self._last_speech_time = now
+            else:
+                self._consecutive_loud_chunks = 0
 
             if self._level_callback is not None:
                 self._level_callback(self.current_level)
@@ -193,6 +200,7 @@ class AudioRecorder:
         self._speech_detected = False
         self._calibration_rms.clear()
         self._calibrated = False
+        self._consecutive_loud_chunks = 0
         self._active_threshold = self._base_threshold
         self.current_level = 0.0
 

@@ -785,9 +785,15 @@ class ZetroMainWindow(QMainWindow):
 
         # Recording is active: wait for speech, then wait for 3s silence after speech ends
         if self._recorder.has_speech:
-            self.terminal_screen.voice_status_label.setText("VOICE: SPEAKING DETECTED...")
+            silence = self._recorder.silence_duration()
+            if silence >= 0.5:
+                self.terminal_screen.voice_status_label.setText(
+                    f"VOICE: PAUSE {silence:.1f}s / 3.0s..."
+                )
+            else:
+                self.terminal_screen.voice_status_label.setText("VOICE: SPEAKING DETECTED...")
             if (
-                self._recorder.silence_duration() >= 3.0
+                silence >= 3.0
                 or self._recorder.recording_duration() >= 60.0
             ):
                 self._level_timer.stop()
