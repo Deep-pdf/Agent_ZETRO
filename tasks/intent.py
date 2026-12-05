@@ -25,6 +25,7 @@ class FilesystemIntent:
     READ_FILE = "READ_FILE"
     LIST_DIRECTORY = "LIST_DIRECTORY"
     SEARCH_FILES = "SEARCH_FILES"
+    MULTI_STEP = "MULTI_STEP"
     GENERAL = "GENERAL"
     AMBIGUOUS = "AMBIGUOUS"
 
@@ -127,11 +128,31 @@ def classify_filesystem_intent(request_text: str) -> IntentClassification:
         return IntentClassification(FilesystemIntent.GENERAL, "Empty request.")
 
     # 1. Compound sequential update + copy (e.g. "Change the content of yo yo to ... and create a copy ... inside Documents")
-    if _is_overwrite_phrase(low) and _is_copy_phrase(low):
+    if _is_overwrite_phrase(low) and _is_copy_phrase(low) and not re.search(r"\b(rename|delete|move)\b", low):
         return IntentClassification(
             FilesystemIntent.OVERWRITE_AND_COPY,
             "Request specifies overwriting a file and then copying it to a destination.",
             sub_operations=(FilesystemIntent.OVERWRITE_FILE, FilesystemIntent.COPY_FILE),
+        )
+
+    # 1b. Multi-step workflow combining multiple distinct filesystem actions (e.g. create + write + rename + copy)
+    distinct_verbs = 0
+    if re.search(r"\b(create|make|new)\b", low) and not _is_copy_phrase(low):
+        distinct_verbs += 1
+    if re.search(r"\brename\b", low):
+        distinct_verbs += 1
+    if _is_copy_phrase(low):
+        distinct_verbs += 1
+    if re.search(r"\bmove\b", low):
+        distinct_verbs += 1
+    if re.search(r"\b(delete|remove|erase)\b", low):
+        distinct_verbs += 1
+    if _is_overwrite_phrase(low) or re.search(r"\bwrite\b", low):
+        distinct_verbs += 1
+    if distinct_verbs >= 2 and ("," in low or " and " in low or " then " in low):
+        return IntentClassification(
+            FilesystemIntent.MULTI_STEP,
+            "Request combines multiple sequential filesystem operations.",
         )
 
     # 2. Explicit append

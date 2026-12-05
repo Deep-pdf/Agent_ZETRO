@@ -274,7 +274,11 @@ class ZetroMainWindow(QMainWindow):
         self.terminal_screen = TerminalScreen(self._theme)
         self.tasks_screen = TasksScreen(self._task_manager)
         self.memory_screen = MemoryScreen(self._brain.memory_manager)
-        self.modules_screen = ModulesScreen()
+        self.modules_screen = ModulesScreen(
+            router=self._brain.router,
+            tool_registry=create_default_registry(),
+            permission_manager=self._permission_manager,
+        )
         self.settings_screen = SettingsScreen(
             self._settings,
             self._theme,
@@ -596,6 +600,10 @@ class ZetroMainWindow(QMainWindow):
             self.settings_screen.sync_from_settings(self._settings)
             self._populate_provider_and_model_controls()
             self._sync_status_displays()
+            self.modules_screen.refresh_capabilities(
+                router=self._brain.router,
+                permission_manager=self._permission_manager,
+            )
             if mode == "ollama":
                 self.start_discovery(mode="ollama")
         except ProviderError as exc:
@@ -621,6 +629,10 @@ class ZetroMainWindow(QMainWindow):
         save_user_preferences(self._settings)
         self.settings_screen.sync_from_settings(self._settings)
         self._sync_status_displays()
+        self.modules_screen.refresh_capabilities(
+            router=self._brain.router,
+            permission_manager=self._permission_manager,
+        )
         self.start_discovery(mode=mode)
 
     def _on_status_notice(self, message: str, is_error: bool) -> None:
@@ -659,6 +671,10 @@ class ZetroMainWindow(QMainWindow):
             save_user_preferences(self._settings)
             self._populate_provider_and_model_controls()
             self._sync_status_displays()
+            self.modules_screen.refresh_capabilities(
+                router=self._brain.router,
+                permission_manager=self._permission_manager,
+            )
             self.status_screen.refresh(new_settings, self._snapshot)
             self.terminal_screen.append_system_message(
                 f"CONFIGURATION APPLIED: PROVIDER={self._brain.active_provider_name.upper()} "
@@ -852,6 +868,10 @@ class ZetroMainWindow(QMainWindow):
         save_permission_preferences(
             self._permission_manager.mode,
             self._permission_manager.allowed_dirs,
+        )
+        self.modules_screen.refresh_capabilities(
+            router=self._brain.router,
+            permission_manager=self._permission_manager,
         )
         self.footer_center.setText(
             f"STATUS: PERMISSION MODE = {self._permission_manager.mode}"

@@ -178,9 +178,13 @@ class TaskExecutor:
         self._router = router
 
     def _build_planner_system_prompt(self, op_spec: OperationSpec) -> str:
-        tools_desc = self._tools.describe_for_prompt(
-            allowed_names=op_spec.allowed_tools or None
+        # In FULL CONTROL, expose the complete universal ToolRegistry to every provider.
+        allowed_for_prompt = (
+            None
+            if self._permissions.is_global_scope
+            else (op_spec.allowed_tools or None)
         )
+        tools_desc = self._tools.describe_for_prompt(allowed_names=allowed_for_prompt)
         downloads_dir = str(resolve_windows_downloads_dir())
         if self._permissions.is_global_scope:
             idx = self._permissions.get_filesystem_index()
@@ -619,7 +623,11 @@ class TaskExecutor:
         last_reason = ""
 
         tool_schemas = self._tools.to_json_schemas(
-            allowed_names=op_spec.allowed_tools or None
+            allowed_names=(
+                None
+                if self._permissions.is_global_scope
+                else (op_spec.allowed_tools or None)
+            )
         )
 
         for step in range(1, self._max_steps + 1):
@@ -659,13 +667,18 @@ class TaskExecutor:
                         emit_update()
                         return ExecutionOutcome(task_id=task_id, status=TaskStatus.CANCELLED)
 
+                    normalized_tc = replace(
+                        tc,
+                        operation_id=op_spec.operation,
+                        task_id=task_id,
+                    )
                     outcome_or_obs = self._run_validated_tool(
                         task_id=task_id,
                         step=step,
                         request_text=request_text,
                         op_spec=op_spec,
-                        tool_name=tc.name,
-                        raw_args=tc.arguments,
+                        tool_name=normalized_tc.name,
+                        raw_args=normalized_tc.arguments,
                         last_provider=last_provider,
                         last_model=last_model,
                         actions_performed=actions_performed,

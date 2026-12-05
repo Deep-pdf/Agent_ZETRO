@@ -34,7 +34,9 @@ from PySide6.QtWidgets import (
 
 from config.settings import Settings
 from core.brain import ZetroBrain
+from core.capabilities import inspect_provider_capabilities
 from core.discovery import ConnectionStatus, DiscoverySnapshot
+from core.router import AIRouter
 from interface.theme import ThemeConfig
 from memory.manager import MemoryManager
 from security.permissions import PermissionErrorDetail, PermissionManager, PermissionMode
@@ -735,8 +737,17 @@ class ModulesScreen(QWidget):
         ("BROWSER_AUTOMATION", "LOCKED (PHASE 4)", "Playwright web automation disabled in current phase."),
     )
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        router: AIRouter | None = None,
+        tool_registry=None,
+        permission_manager: PermissionManager | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._router = router
+        self._tool_registry = tool_registry
+        self._permissions = permission_manager
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -767,7 +778,45 @@ class ModulesScreen(QWidget):
         splitter.setSizes([380, 560])
         root.addWidget(splitter, stretch=1)
 
+        cap_header_row = QHBoxLayout()
+        cap_label = QLabel("UNIVERSAL TOOL & PROVIDER CAPABILITY INSPECTOR")
+        cap_label.setObjectName("SectionBracket")
+        self.refresh_caps_button = QPushButton("[ REFRESH CAPABILITIES ]")
+        self.refresh_caps_button.clicked.connect(lambda: self.refresh_capabilities())
+        cap_header_row.addWidget(cap_label)
+        cap_header_row.addStretch()
+        cap_header_row.addWidget(self.refresh_caps_button)
+        root.addLayout(cap_header_row)
+
+        self.capability_view = QTextEdit()
+        self.capability_view.setReadOnly(True)
+        self.capability_view.setMaximumHeight(200)
+        root.addWidget(self.capability_view)
+
         self.module_list.setCurrentRow(0)
+        self.refresh_capabilities()
+
+    def refresh_capabilities(
+        self,
+        router: AIRouter | None = None,
+        tool_registry=None,
+        permission_manager: PermissionManager | None = None,
+    ) -> None:
+        if router is not None:
+            self._router = router
+        if tool_registry is not None:
+            self._tool_registry = tool_registry
+        if permission_manager is not None:
+            self._permissions = permission_manager
+        if self._router is None or self._tool_registry is None or self._permissions is None:
+            self.capability_view.setPlainText(
+                "Capability inspector awaiting active AIRouter, ToolRegistry, and PermissionManager."
+            )
+            return
+        report = inspect_provider_capabilities(
+            self._router, self._tool_registry, self._permissions
+        )
+        self.capability_view.setPlainText(report.format_report())
 
     def _on_selected(self, row: int) -> None:
         if row < 0 or row >= len(self._MODULES):

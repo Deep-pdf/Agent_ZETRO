@@ -164,7 +164,8 @@ def test_tests_a_b_c_and_tool_schema_filtering_for_gemini_and_ollama(tmp_path: P
         out_a = ex.execute(rec_a.id, rec_a.original_request)
         assert out_a.status == TaskStatus.COMPLETED
         assert (sub / "updated.txt").is_file() and not src_file.exists()
-        assert "edit_text_file" not in seen_tool_names[-1]
+        assert "edit_text_file" in seen_tool_names[-1]
+        assert "rename_file" in seen_tool_names[-1]
 
         # Test B: Edit contents of updated.txt to Hello ZETRO (verifies no stale RENAME_FILE intent!)
         ai_b = _ScriptedAI()
@@ -173,7 +174,8 @@ def test_tests_a_b_c_and_tool_schema_filtering_for_gemini_and_ollama(tmp_path: P
         out_b = ex.execute(rec_b.id, rec_b.original_request)
         assert out_b.status == TaskStatus.COMPLETED
         assert (sub / "updated.txt").read_text(encoding="utf-8") == "Hello ZETRO"
-        assert "rename_file" not in seen_tool_names[-1]
+        assert "rename_file" in seen_tool_names[-1]
+        assert "overwrite_file" in seen_tool_names[-1]
 
         # Test C: Move updated.txt into Documents
         ai_c = _ScriptedAI()

@@ -15,6 +15,8 @@ class ToolCall:
     arguments: dict[str, Any]
     id: str = ""
     thought_signature: bytes | None = None
+    operation_id: str = ""
+    task_id: str = ""
 
 
 @dataclass(frozen=True)
