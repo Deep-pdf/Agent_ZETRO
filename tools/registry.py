@@ -87,10 +87,13 @@ class ToolRegistry:
         """Return all registered ToolSpec objects sorted by name."""
         return [self._tools[k] for k in sorted(self._tools.keys())]
 
-    def describe_for_prompt(self) -> str:
+    def describe_for_prompt(self, allowed_names: tuple[str, ...] | list[str] | None = None) -> str:
         """Format registered tool schemas concisely for AI planning prompts."""
+        allowed_set = set(allowed_names) if allowed_names else None
         lines: list[str] = []
         for spec in self.list_specs():
+            if allowed_set is not None and spec.name not in allowed_set:
+                continue
             params_desc = ", ".join(
                 f"{p.name}: {p.param_type.__name__}"
                 f"{'' if p.required else f' (optional, default={p.default!r})'}"
@@ -99,11 +102,17 @@ class ToolRegistry:
             lines.append(f"- {spec.name}({params_desc}): {spec.description}")
         return "\n".join(lines)
 
-    def to_json_schemas(self) -> list[dict[str, Any]]:
+    def to_json_schemas(
+        self,
+        allowed_names: tuple[str, ...] | list[str] | None = None,
+    ) -> list[dict[str, Any]]:
         """Export registered tools in standard OpenAI/Ollama JSON function-calling schema."""
+        allowed_set = set(allowed_names) if allowed_names else None
         type_map = {str: "string", int: "integer", bool: "boolean", float: "number"}
         schemas: list[dict[str, Any]] = []
         for spec in self.list_specs():
+            if allowed_set is not None and spec.name not in allowed_set:
+                continue
             properties: dict[str, Any] = {}
             required: list[str] = []
             for p in spec.parameters:

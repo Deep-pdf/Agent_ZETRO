@@ -21,7 +21,8 @@ from security.permissions import (
 )
 from tasks.intent import (
     FilesystemIntent,
-    classify_filesystem_intent,
+    OperationSpec,
+    build_operation_spec,
     validate_tool_for_intent,
 )
 from tasks.manager import TaskManager
@@ -176,8 +177,10 @@ class TaskExecutor:
         """Update the AIRouter used for planning calls."""
         self._router = router
 
-    def _build_planner_system_prompt(self, classified_intent: str = FilesystemIntent.GENERAL) -> str:
-        tools_desc = self._tools.describe_for_prompt()
+    def _build_planner_system_prompt(self, op_spec: OperationSpec) -> str:
+        tools_desc = self._tools.describe_for_prompt(
+            allowed_names=op_spec.allowed_tools or None
+        )
         downloads_dir = str(resolve_windows_downloads_dir())
         if self._permissions.is_global_scope:
             idx = self._permissions.get_filesystem_index()
@@ -203,8 +206,9 @@ class TaskExecutor:
         ctx_summary = self._fs_context.describe_for_prompt()
         ctx_block = f"Recent verified paths:\n{ctx_summary}\n" if ctx_summary else ""
         intent_block = (
-            f"Classified Operation Intent: {classified_intent}\n"
-            if classified_intent != FilesystemIntent.GENERAL
+            f"Authoritative Operation: {op_spec.operation}\n"
+            f"Allowed tools for this operation: {', '.join(op_spec.allowed_tools)}\n"
+            if op_spec.operation != FilesystemIntent.GENERAL and op_spec.allowed_tools
             else ""
         )
 
@@ -291,7 +295,7 @@ class TaskExecutor:
         task_id: str,
         step: int,
         request_text: str,
-        classified_intent: str,
+        op_spec: OperationSpec,
         tool_name: str,
         raw_args: dict[str, Any],
         last_provider: str,
@@ -305,8 +309,22 @@ class TaskExecutor:
         on_disambiguation_requested: Callable[[str, str, tuple[str, ...]], None] | None,
     ) -> str | ExecutionOutcome:
         """Central intent guard, smart path resolution, permission check, and tool execution."""
-        intent_ok, intent_err = validate_tool_for_intent(classified_intent, tool_name)
+        self._logger.info(
+            "STAGE=SELECT | task=%s | step=%d | operation=%s | tool=%s",
+            task_id,
+            step,
+            op_spec.operation,
+            tool_name,
+        )
+        intent_ok, intent_err = validate_tool_for_intent(op_spec.operation, tool_name)
         if not intent_ok:
+            self._logger.warning(
+                "STAGE=VALIDATE_REJECT | task=%s | operation=%s | tool=%s | reason=%s",
+                task_id,
+                op_spec.operation,
+                tool_name,
+                intent_err,
+            )
             warnings.append(intent_err)
             self._tasks.add_step_event(task_id, intent_err)
             emit_update()
@@ -532,10 +550,16 @@ class TaskExecutor:
         )
         emit_update()
 
-        classification = classify_filesystem_intent(request_text)
-        self._tasks.add_step_event(task_id, f"Classified operation: {classification.intent}")
-        if classification.intent == FilesystemIntent.AMBIGUOUS:
-            msg = classification.clarification_question or classification.reason
+        op_spec = build_operation_spec(request_text)
+        self._logger.info(
+            "STAGE=CLASSIFY | task=%s | operation=%s | allowed_tools=%s",
+            task_id,
+            op_spec.operation,
+            op_spec.allowed_tools,
+        )
+        self._tasks.add_step_event(task_id, f"Classified operation: {op_spec.operation}")
+        if op_spec.operation == FilesystemIntent.AMBIGUOUS:
+            msg = op_spec.clarification_question or op_spec.reason
             self._tasks.fail_task(
                 task_id,
                 error_text=msg,
@@ -549,7 +573,7 @@ class TaskExecutor:
         scratchpad: list[ChatMessage] = [
             ChatMessage(
                 role="system",
-                content=self._build_planner_system_prompt(classification.intent),
+                content=self._build_planner_system_prompt(op_spec),
             ),
             ChatMessage(role="user", content=request_text),
         ]
@@ -558,7 +582,9 @@ class TaskExecutor:
         last_model = self._router.get_provider().model
         last_reason = ""
 
-        tool_schemas = self._tools.to_json_schemas()
+        tool_schemas = self._tools.to_json_schemas(
+            allowed_names=op_spec.allowed_tools or None
+        )
 
         for step in range(1, self._max_steps + 1):
             if cancel_evt.is_set():
@@ -601,7 +627,7 @@ class TaskExecutor:
                         task_id=task_id,
                         step=step,
                         request_text=request_text,
-                        classified_intent=classification.intent,
+                        op_spec=op_spec,
                         tool_name=tc.name,
                         raw_args=tc.arguments,
                         last_provider=last_provider,
@@ -745,7 +771,7 @@ class TaskExecutor:
                 task_id=task_id,
                 step=step,
                 request_text=request_text,
-                classified_intent=classification.intent,
+                op_spec=op_spec,
                 tool_name=tool_name,
                 raw_args=raw_args,
                 last_provider=last_provider,
