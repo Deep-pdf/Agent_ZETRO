@@ -141,10 +141,25 @@ class GeminiProvider(BaseProvider):
                 continue
 
             if msg.role == "assistant" and msg.tool_calls:
-                parts = [
-                    types.Part.from_function_call(name=tc.name, args=dict(tc.arguments))
-                    for tc in msg.tool_calls
-                ]
+                parts: list[types.Part] = []
+                for tc in msg.tool_calls:
+                    if tc.thought_signature is not None:
+                        parts.append(
+                            types.Part(
+                                function_call=types.FunctionCall(
+                                    name=tc.name,
+                                    args=dict(tc.arguments),
+                                ),
+                                thought_signature=tc.thought_signature,
+                            )
+                        )
+                    else:
+                        parts.append(
+                            types.Part.from_function_call(
+                                name=tc.name,
+                                args=dict(tc.arguments),
+                            )
+                        )
                 contents.append(types.Content(role="model", parts=parts))
                 continue
 
@@ -185,17 +200,43 @@ class GeminiProvider(BaseProvider):
         return isinstance(exc, (TimeoutError, ConnectionError, OSError))
 
     def _format_api_error(self, exc: genai_errors.APIError) -> ProviderError:
-        """Map a Gemini APIError to a clear, user-friendly ProviderError."""
+        """Map a Gemini APIError to a clear, accurate ProviderError without leaking secrets."""
         code = getattr(exc, "code", None)
-        if code in (401, 403):
+        status = getattr(exc, "status", None) or ""
+        raw_msg = str(getattr(exc, "message", None) or str(exc) or "").strip()
+        low_msg = raw_msg.lower()
+
+        if code == 401 or "api_key" in low_msg or "api key" in low_msg:
             return ProviderError(
-                f"Gemini authentication failed (HTTP {code}). "
+                f"Gemini authentication failed (HTTP {code or 401}). "
                 "Verify GEMINI_API_KEY in your .env file."
             )
-        if code in (400, 404):
+        if code == 403:
+            return ProviderError(
+                f"Gemini permission denied (HTTP 403{f', {status}' if status else ''}): "
+                f"{raw_msg or 'Verify API key permissions and project billing.'}"
+            )
+        if code == 404 or (
+            code == 400
+            and any(
+                tok in low_msg
+                for tok in (
+                    "is not found",
+                    "not supported for generatecontent",
+                    "unknown model",
+                    "invalid model",
+                    "model_not_found",
+                )
+            )
+        ):
             return ProviderError(
                 f"Gemini model '{self._model}' is unavailable or invalid (HTTP {code}). "
                 "Verify GEMINI_MODEL in your .env file."
+            )
+        if code == 400:
+            detail = raw_msg or "Invalid request payload or generation parameter."
+            return ProviderError(
+                f"Gemini request rejected (HTTP 400{f', {status}' if status else ''}): {detail}"
             )
         if code == 429:
             return ProviderError(
@@ -208,7 +249,7 @@ class GeminiProvider(BaseProvider):
                 "Please try again in a moment."
             )
         return ProviderError(
-            f"Gemini API request failed (HTTP {code or 'unknown'})."
+            f"Gemini API request failed (HTTP {code or 'unknown'}): {raw_msg or 'Unknown error.'}"
         )
 
     def _format_unexpected_error(self, exc: Exception) -> ProviderError:
@@ -282,15 +323,39 @@ class GeminiProvider(BaseProvider):
             assert last_exc is not None
             raise self._format_unexpected_error(last_exc)
 
-        raw_fc = getattr(response, "function_calls", None) or []
         tool_calls: list[ToolCall] = []
-        for idx, fc in enumerate(raw_fc):
-            name = str(getattr(fc, "name", "") or "").strip()
-            if not name:
-                continue
-            args = getattr(fc, "args", None)
-            arg_dict = dict(args) if isinstance(args, dict) else {}
-            tool_calls.append(ToolCall(id=f"gemini_call_{idx + 1}", name=name, arguments=arg_dict))
+        candidates = getattr(response, "candidates", None) or []
+        if candidates:
+            content_obj = getattr(candidates[0], "content", None)
+            parts_list = getattr(content_obj, "parts", None) or []
+            for idx, part in enumerate(parts_list):
+                fc = getattr(part, "function_call", None)
+                if fc is None:
+                    continue
+                name = str(getattr(fc, "name", "") or "").strip()
+                if not name:
+                    continue
+                args = getattr(fc, "args", None)
+                arg_dict = dict(args) if isinstance(args, dict) else {}
+                sig = getattr(part, "thought_signature", None)
+                tool_calls.append(
+                    ToolCall(
+                        id=f"gemini_call_{idx + 1}",
+                        name=name,
+                        arguments=arg_dict,
+                        thought_signature=sig,
+                    )
+                )
+
+        if not tool_calls:
+            raw_fc = getattr(response, "function_calls", None) or []
+            for idx, fc in enumerate(raw_fc):
+                name = str(getattr(fc, "name", "") or "").strip()
+                if not name:
+                    continue
+                args = getattr(fc, "args", None)
+                arg_dict = dict(args) if isinstance(args, dict) else {}
+                tool_calls.append(ToolCall(id=f"gemini_call_{idx + 1}", name=name, arguments=arg_dict))
 
         text: str | None = None
         try:
