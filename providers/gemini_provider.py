@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import random
 import time
@@ -16,6 +17,7 @@ from providers.base_provider import (
     ChatMessage,
     ProviderError,
     ProviderResponse,
+    ToolCall,
 )
 
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
@@ -82,8 +84,31 @@ class GeminiProvider(BaseProvider):
         return self._client
 
     @staticmethod
+    def _convert_tools(tools: Sequence[dict[str, Any]] | None) -> list[types.Tool] | None:
+        if not tools:
+            return None
+        declarations: list[types.FunctionDeclaration] = []
+        for item in tools:
+            fn = item.get("function") if isinstance(item, dict) else None
+            if not isinstance(fn, dict):
+                continue
+            name = str(fn.get("name", "")).strip()
+            if not name:
+                continue
+            declarations.append(
+                types.FunctionDeclaration(
+                    name=name,
+                    description=str(fn.get("description", "")),
+                    parameters=fn.get("parameters") or {"type": "object", "properties": {}},
+                )
+            )
+        return [types.Tool(function_declarations=declarations)] if declarations else None
+
+    @classmethod
     def _build_payload(
+        cls,
         messages: Sequence[ChatMessage],
+        tools: Sequence[dict[str, Any]] | None = None,
     ) -> tuple[list[types.Content], types.GenerateContentConfig | None]:
         """Convert ChatMessage history to Gemini Content objects and optional config."""
         system_parts: list[str] = []
@@ -93,6 +118,34 @@ class GeminiProvider(BaseProvider):
             if msg.role == "system":
                 if msg.content.strip():
                     system_parts.append(msg.content.strip())
+                continue
+
+            if msg.role == "tool":
+                try:
+                    parsed_resp = json.loads(msg.content) if msg.content else {}
+                except Exception:
+                    parsed_resp = {"result": msg.content}
+                if not isinstance(parsed_resp, dict):
+                    parsed_resp = {"result": parsed_resp}
+                contents.append(
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part.from_function_response(
+                                name=msg.tool_name or "tool",
+                                response=parsed_resp,
+                            )
+                        ],
+                    )
+                )
+                continue
+
+            if msg.role == "assistant" and msg.tool_calls:
+                parts = [
+                    types.Part.from_function_call(name=tc.name, args=dict(tc.arguments))
+                    for tc in msg.tool_calls
+                ]
+                contents.append(types.Content(role="model", parts=parts))
                 continue
 
             gemini_role = "model" if msg.role == "assistant" else "user"
@@ -106,11 +159,14 @@ class GeminiProvider(BaseProvider):
         if not contents:
             raise ProviderError("Cannot generate a response without at least one user message.")
 
-        config = (
-            types.GenerateContentConfig(system_instruction="\n\n".join(system_parts))
-            if system_parts
-            else None
-        )
+        gemini_tools = cls._convert_tools(tools)
+        config_kwargs: dict[str, Any] = {}
+        if system_parts:
+            config_kwargs["system_instruction"] = "\n\n".join(system_parts)
+        if gemini_tools:
+            config_kwargs["tools"] = gemini_tools
+
+        config = types.GenerateContentConfig(**config_kwargs) if config_kwargs else None
         return contents, config
 
     def _compute_backoff(self, attempt: int) -> float:
@@ -168,11 +224,19 @@ class GeminiProvider(BaseProvider):
 
     def generate(self, messages: Sequence[ChatMessage]) -> ProviderResponse:
         """Send conversation messages to the Gemini API with bounded retries."""
+        return self.generate_with_tools(messages, tools=None)
+
+    def generate_with_tools(
+        self,
+        messages: Sequence[ChatMessage],
+        tools: Sequence[dict[str, Any]] | None = None,
+    ) -> ProviderResponse:
+        """Send conversation messages (and optional tool schemas) to Gemini."""
         if not messages:
             raise ProviderError("Cannot generate a response from empty messages.")
 
         client = self._get_client()
-        contents, config = self._build_payload(messages)
+        contents, config = self._build_payload(messages, tools=tools)
 
         last_exc: Exception | None = None
         for attempt in range(1, self._max_attempts + 1):
@@ -218,12 +282,30 @@ class GeminiProvider(BaseProvider):
             assert last_exc is not None
             raise self._format_unexpected_error(last_exc)
 
-        text = getattr(response, "text", None)
-        if not text or not str(text).strip():
+        raw_fc = getattr(response, "function_calls", None) or []
+        tool_calls: list[ToolCall] = []
+        for idx, fc in enumerate(raw_fc):
+            name = str(getattr(fc, "name", "") or "").strip()
+            if not name:
+                continue
+            args = getattr(fc, "args", None)
+            arg_dict = dict(args) if isinstance(args, dict) else {}
+            tool_calls.append(ToolCall(id=f"gemini_call_{idx + 1}", name=name, arguments=arg_dict))
+
+        text: str | None = None
+        try:
+            text = getattr(response, "text", None)
+        except Exception:
+            text = None
+
+        cleaned_text = str(text).strip() if text else ""
+        if not cleaned_text and not tool_calls:
             raise ProviderError("Gemini returned an empty response.")
 
         return ProviderResponse(
-            content=str(text).strip(),
+            content=cleaned_text,
             model=self._model,
             provider=self.name,
+            tool_calls=tuple(tool_calls),
+            supports_native_tools=True,
         )

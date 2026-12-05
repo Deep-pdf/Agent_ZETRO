@@ -95,6 +95,36 @@ class ToolRegistry:
             lines.append(f"- {spec.name}({params_desc}): {spec.description}")
         return "\n".join(lines)
 
+    def to_json_schemas(self) -> list[dict[str, Any]]:
+        """Export registered tools in standard OpenAI/Ollama JSON function-calling schema."""
+        type_map = {str: "string", int: "integer", bool: "boolean", float: "number"}
+        schemas: list[dict[str, Any]] = []
+        for spec in self.list_specs():
+            properties: dict[str, Any] = {}
+            required: list[str] = []
+            for p in spec.parameters:
+                properties[p.name] = {
+                    "type": type_map.get(p.param_type, "string"),
+                    "description": p.description or p.name,
+                }
+                if p.required:
+                    required.append(p.name)
+            schemas.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": spec.name,
+                        "description": spec.description,
+                        "parameters": {
+                            "type": "object",
+                            "properties": properties,
+                            "required": required,
+                        },
+                    },
+                }
+            )
+        return schemas
+
     @staticmethod
     def validate_args(spec: ToolSpec, raw_args: dict[str, Any]) -> dict[str, Any]:
         """Validate and coerce arguments against `spec.parameters`."""

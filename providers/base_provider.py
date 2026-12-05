@@ -4,7 +4,16 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any, Sequence
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """Normalized tool invocation emitted by any AI provider."""
+
+    name: str
+    arguments: dict[str, Any]
+    id: str = ""
 
 
 @dataclass(frozen=True)
@@ -13,10 +22,27 @@ class ChatMessage:
 
     role: str
     content: str
+    tool_calls: tuple[ToolCall, ...] = ()
+    tool_name: str = ""
+    tool_call_id: str = ""
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize message to a standard role/content dictionary."""
-        return {"role": self.role, "content": self.content}
+        payload: dict[str, Any] = {"role": self.role, "content": self.content}
+        if self.tool_calls:
+            payload["tool_calls"] = [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.name, "arguments": tc.arguments},
+                }
+                for tc in self.tool_calls
+            ]
+        if self.tool_name:
+            payload["tool_name"] = self.tool_name
+        if self.tool_call_id:
+            payload["tool_call_id"] = self.tool_call_id
+        return payload
 
 
 @dataclass(frozen=True)
@@ -27,6 +53,8 @@ class ProviderResponse:
     model: str
     provider: str
     routing_reason: str = ""
+    tool_calls: tuple[ToolCall, ...] = ()
+    supports_native_tools: bool = True
 
 
 class ProviderError(Exception):
@@ -48,14 +76,16 @@ class BaseProvider(ABC):
 
     @abstractmethod
     def generate(self, messages: Sequence[ChatMessage]) -> ProviderResponse:
-        """Generate a response from the provider given conversation messages.
+        """Generate a response from the provider given conversation messages."""
 
-        Args:
-            messages: Ordered sequence of ChatMessage objects.
+    def generate_with_tools(
+        self,
+        messages: Sequence[ChatMessage],
+        tools: Sequence[dict[str, Any]] | None = None,
+    ) -> ProviderResponse:
+        """Generate a response with optional JSON tool schemas.
 
-        Returns:
-            A normalized ProviderResponse.
-
-        Raises:
-            ProviderError: If configuration is invalid or the request fails.
+        Providers supporting native tool calling override this method.
+        Default implementation falls back to `generate(messages)`.
         """
+        return self.generate(messages)

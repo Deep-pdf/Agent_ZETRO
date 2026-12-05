@@ -11,7 +11,7 @@ from typing import Any, Callable, Sequence
 
 from core.router import AIRouter
 from memory.manager import MemoryManager
-from providers.base_provider import ChatMessage, ProviderError, ProviderResponse
+from providers.base_provider import ChatMessage, ProviderError, ProviderResponse, ToolCall
 from security.permissions import (
     PermissionErrorDetail,
     PermissionManager,
@@ -63,23 +63,32 @@ class ApprovalCoordinator:
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
-    """Extract a JSON object from raw model output (handling optional markdown fences)."""
+    """Extract a JSON object from raw model output (handling thinking tags and markdown fences)."""
     cleaned = raw_text.strip()
+    if "</think>" in cleaned:
+        cleaned = cleaned.split("</think>")[-1].strip()
     fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned, re.IGNORECASE)
     if fence_match:
         cleaned = fence_match.group(1).strip()
 
-    if not cleaned.startswith("{"):
-        brace_start = cleaned.find("{")
-        brace_end = cleaned.rfind("}")
-        if brace_start != -1 and brace_end > brace_start:
-            cleaned = cleaned[brace_start : brace_end + 1]
-
     try:
         parsed = json.loads(cleaned)
-        return parsed if isinstance(parsed, dict) else None
+        if isinstance(parsed, dict):
+            return parsed
     except json.JSONDecodeError:
-        return None
+        pass
+
+    decoder = json.JSONDecoder()
+    for idx in range(len(cleaned) - 1, -1, -1):
+        if cleaned[idx] != "{":
+            continue
+        try:
+            obj, _ = decoder.raw_decode(cleaned, idx)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
 
 
 class TaskExecutor:
@@ -129,7 +138,15 @@ class TaskExecutor:
             approved = ", ".join(str(d) for d in self._permissions.allowed_dirs)
             scope_block = f"Approved directories: {approved}\n"
             rule_5 = "5. Never request shell commands or paths outside approved directories.\n"
+
+        provider = self._router.get_provider()
+        no_think_hint = ""
+        caps_fn = getattr(provider, "get_capabilities", None)
+        if callable(caps_fn) and "thinking" in caps_fn():
+            no_think_hint = "/no_think\n"
+
         return (
+            f"{no_think_hint}"
             "You are ZETRO, a careful Windows 10 desktop AI agent.\n"
             f"{scope_block}"
             f"User Downloads directory: {downloads_dir}\n"
@@ -150,6 +167,7 @@ class TaskExecutor:
         self,
         request_text: str,
         messages: Sequence[ChatMessage],
+        tools: Sequence[dict[str, Any]] | None = None,
     ) -> ProviderResponse:
         decision = self._router.resolve_for_query(request_text)
         candidates = (decision.provider_key, *decision.fallback_order)
@@ -158,7 +176,10 @@ class TaskExecutor:
         for idx, key in enumerate(candidates):
             provider = self._router.get_provider(key)
             try:
-                raw = provider.generate(messages)
+                if hasattr(provider, "generate_with_tools"):
+                    raw = provider.generate_with_tools(messages, tools=tools)
+                else:
+                    raw = provider.generate(messages)
                 reason = (
                     decision.reason
                     if idx == 0
@@ -198,6 +219,96 @@ class TaskExecutor:
         )
         detail = f"{tool_name}({json.dumps(args)})"
         return needs, detail
+
+    def _run_validated_tool(
+        self,
+        *,
+        task_id: str,
+        step: int,
+        tool_name: str,
+        raw_args: dict[str, Any],
+        last_provider: str,
+        last_model: str,
+        actions_performed: list[str],
+        files_changed: list[str],
+        warnings: list[str],
+        cancel_evt: threading.Event,
+        emit_update: Callable[[], None],
+        on_approval_requested: Callable[[str], None] | None,
+    ) -> str | ExecutionOutcome:
+        """Central permission check, optional approval wait, policy revalidation, and tool execution."""
+        perm_check = self._tools.check_permission(tool_name, raw_args, self._permissions)
+        approved_for_step = False
+        if perm_check.valid and perm_check.needs_approval:
+            policy_ver_at_request = self._permissions.policy_version
+            detail_payload = json.dumps(
+                {
+                    "tool": tool_name,
+                    "operation": perm_check.operation,
+                    "path": perm_check.target_path,
+                    "exists": perm_check.exists,
+                    "reason": perm_check.reason,
+                }
+            )
+            approval = self._tasks.request_approval(task_id, tool_name, detail_payload)
+            wait_evt = self._approvals.register(approval.id)
+            emit_update()
+            if on_approval_requested is not None:
+                on_approval_requested(task_id)
+
+            while not wait_evt.is_set():
+                if cancel_evt.is_set():
+                    self._tasks.resolve_approval(approval.id, False)
+                    self._tasks.cancel_task(task_id, actions_performed=actions_performed)
+                    emit_update()
+                    return ExecutionOutcome(task_id=task_id, status=TaskStatus.CANCELLED)
+                wait_evt.wait(0.15)
+
+            approved = self._approvals.consume_decision(approval.id)
+            if not approved or self._permissions.policy_version != policy_ver_at_request:
+                if approved and self._permissions.policy_version != policy_ver_at_request:
+                    self._tasks.add_step_event(
+                        task_id,
+                        "Authorization revoked because permission settings changed.",
+                    )
+                self._tasks.cancel_task(task_id, actions_performed=actions_performed)
+                emit_update()
+                return ExecutionOutcome(task_id=task_id, status=TaskStatus.CANCELLED)
+            approved_for_step = True
+
+        progress = int((step / float(self._max_steps)) * 90)
+        self._tasks.transition(
+            task_id,
+            TaskStatus.RUNNING,
+            activity=f"Step {step}: executing {tool_name}",
+            progress_percent=progress,
+            provider=last_provider,
+            model=last_model,
+            event_message=f"Executing tool '{tool_name}'",
+        )
+        emit_update()
+
+        result: ToolResult = self._tools.execute(
+            tool_name,
+            raw_args,
+            self._permissions,
+            approved=approved_for_step,
+        )
+        if result.success:
+            actions_performed.append(f"Executed {tool_name}({json.dumps(raw_args)})")
+            for f in result.files_changed:
+                if f not in files_changed:
+                    files_changed.append(f)
+            self._tasks.add_step_event(task_id, f"Tool '{tool_name}' succeeded")
+            observation = json.dumps({"success": True, "output": result.output})
+        else:
+            err_msg = result.error or "Unknown tool error"
+            warnings.append(f"Tool '{tool_name}' failed: {err_msg}")
+            self._tasks.add_step_event(task_id, f"Tool '{tool_name}' failed: {err_msg}")
+            observation = json.dumps({"success": False, "error": err_msg})
+
+        emit_update()
+        return observation
 
     def execute(
         self,
@@ -240,6 +351,8 @@ class TaskExecutor:
         last_model = self._router.get_provider().model
         last_reason = ""
 
+        tool_schemas = self._tools.to_json_schemas()
+
         for step in range(1, self._max_steps + 1):
             if cancel_evt.is_set():
                 self._tasks.cancel_task(task_id, actions_performed=actions_performed)
@@ -247,7 +360,7 @@ class TaskExecutor:
                 return ExecutionOutcome(task_id=task_id, status=TaskStatus.CANCELLED)
 
             try:
-                ai_resp = self._call_provider(request_text, scratchpad)
+                ai_resp = self._call_provider(request_text, scratchpad, tools=tool_schemas)
                 last_provider = ai_resp.provider
                 last_model = ai_resp.model
                 last_reason = ai_resp.routing_reason
@@ -262,9 +375,88 @@ class TaskExecutor:
                 emit_update()
                 return ExecutionOutcome(task_id=task_id, status=TaskStatus.FAILED, error=str(exc))
 
+            # Path A: Provider returned native structured tool_calls (Ollama tools / Gemini function_calls)
+            if ai_resp.tool_calls:
+                scratchpad.append(
+                    ChatMessage(
+                        role="assistant",
+                        content=ai_resp.content,
+                        tool_calls=ai_resp.tool_calls,
+                    )
+                )
+                for tc in ai_resp.tool_calls:
+                    if cancel_evt.is_set():
+                        self._tasks.cancel_task(task_id, actions_performed=actions_performed)
+                        emit_update()
+                        return ExecutionOutcome(task_id=task_id, status=TaskStatus.CANCELLED)
+
+                    outcome_or_obs = self._run_validated_tool(
+                        task_id=task_id,
+                        step=step,
+                        tool_name=tc.name,
+                        raw_args=tc.arguments,
+                        last_provider=last_provider,
+                        last_model=last_model,
+                        actions_performed=actions_performed,
+                        files_changed=files_changed,
+                        warnings=warnings,
+                        cancel_evt=cancel_evt,
+                        emit_update=emit_update,
+                        on_approval_requested=on_approval_requested,
+                    )
+                    if isinstance(outcome_or_obs, ExecutionOutcome):
+                        return outcome_or_obs
+
+                    scratchpad.append(
+                        ChatMessage(
+                            role="tool",
+                            content=outcome_or_obs,
+                            tool_name=tc.name,
+                            tool_call_id=tc.id,
+                        )
+                    )
+                continue
+
+            # Path B: JSON-structured planning fallback (or direct text answer)
             parsed = _extract_json_object(ai_resp.content)
             if parsed is None:
-                # Model answered directly in plain text (e.g. conceptual task needing no tools)
+                if not actions_performed and warnings:
+                    err_summary = "; ".join(warnings)
+                    self._tasks.fail_task(
+                        task_id,
+                        error_text=err_summary,
+                        provider=last_provider,
+                        model=last_model,
+                        actions_performed=actions_performed,
+                    )
+                    emit_update()
+                    return ExecutionOutcome(
+                        task_id=task_id,
+                        status=TaskStatus.FAILED,
+                        response=ProviderResponse(
+                            content=ai_resp.content,
+                            model=last_model,
+                            provider=last_provider,
+                            routing_reason=last_reason,
+                        ),
+                        error=err_summary,
+                    )
+                if not ai_resp.supports_native_tools and not actions_performed:
+                    err_msg = (
+                        f"Model '{last_model}' ({last_provider}) does not support native tool calling "
+                        "and did not return a valid structured JSON tool plan. "
+                        "Switch to a tool-capable model (e.g., qwen3:4b or gemini)."
+                    )
+                    self._tasks.fail_task(
+                        task_id,
+                        error_text=err_msg,
+                        provider=last_provider,
+                        model=last_model,
+                        actions_performed=actions_performed,
+                    )
+                    emit_update()
+                    return ExecutionOutcome(task_id=task_id, status=TaskStatus.FAILED, error=err_msg)
+
                 actions_performed.append(
                     f"Generated direct response via {last_provider} ({last_model})"
                 )
@@ -282,6 +474,9 @@ class TaskExecutor:
                 )
 
             action = str(parsed.get("action", "")).strip().lower()
+            if not action and "tool" in parsed:
+                action = "tool_call"
+
             if action == "final_answer":
                 answer = str(parsed.get("answer", "")).strip() or ai_resp.content
                 if not actions_performed and warnings:
@@ -326,101 +521,57 @@ class TaskExecutor:
                 break
 
             tool_name = str(parsed.get("tool", "")).strip()
-            raw_args = parsed.get("args", {})
+            raw_args = parsed.get("args") or parsed.get("arguments") or parsed.get("parameters") or {}
             if not isinstance(raw_args, dict):
                 raw_args = {}
+            if not raw_args:
+                raw_args = {
+                    k: v
+                    for k, v in parsed.items()
+                    if k not in {"action", "tool", "args", "arguments", "parameters", "thought"}
+                }
 
-            # Centralized permission & path validation before execution
-            perm_check = self._tools.check_permission(tool_name, raw_args, self._permissions)
-            approved_for_step = False
-            if perm_check.valid and perm_check.needs_approval:
-                policy_ver_at_request = self._permissions.policy_version
-                detail_payload = json.dumps(
-                    {
-                        "tool": tool_name,
-                        "operation": perm_check.operation,
-                        "path": perm_check.target_path,
-                        "exists": perm_check.exists,
-                        "reason": perm_check.reason,
-                    }
-                )
-                approval = self._tasks.request_approval(task_id, tool_name, detail_payload)
-                wait_evt = self._approvals.register(approval.id)
-                emit_update()
-                if on_approval_requested is not None:
-                    on_approval_requested(task_id)
-
-                while not wait_evt.is_set():
-                    if cancel_evt.is_set():
-                        self._tasks.resolve_approval(approval.id, False)
-                        self._tasks.cancel_task(task_id, actions_performed=actions_performed)
-                        emit_update()
-                        return ExecutionOutcome(task_id=task_id, status=TaskStatus.CANCELLED)
-                    wait_evt.wait(0.15)
-
-                approved = self._approvals.consume_decision(approval.id)
-                # Revalidate policy version immediately before executing
-                if not approved or self._permissions.policy_version != policy_ver_at_request:
-                    if approved and self._permissions.policy_version != policy_ver_at_request:
-                        self._tasks.add_step_event(
-                            task_id,
-                            "Authorization revoked because permission settings changed.",
-                        )
-                    self._tasks.cancel_task(task_id, actions_performed=actions_performed)
-                    emit_update()
-                    return ExecutionOutcome(task_id=task_id, status=TaskStatus.CANCELLED)
-                approved_for_step = True
-
-            progress = int((step / float(self._max_steps)) * 90)
-            self._tasks.transition(
-                task_id,
-                TaskStatus.RUNNING,
-                activity=f"Step {step}: executing {tool_name}",
-                progress_percent=progress,
-                provider=last_provider,
-                model=last_model,
-                event_message=f"Executing tool '{tool_name}'",
+            outcome_or_obs = self._run_validated_tool(
+                task_id=task_id,
+                step=step,
+                tool_name=tool_name,
+                raw_args=raw_args,
+                last_provider=last_provider,
+                last_model=last_model,
+                actions_performed=actions_performed,
+                files_changed=files_changed,
+                warnings=warnings,
+                cancel_evt=cancel_evt,
+                emit_update=emit_update,
+                on_approval_requested=on_approval_requested,
             )
-            emit_update()
+            if isinstance(outcome_or_obs, ExecutionOutcome):
+                return outcome_or_obs
 
-            result: ToolResult = self._tools.execute(
-                tool_name,
-                raw_args,
-                self._permissions,
-                approved=approved_for_step,
-            )
-            if result.success:
-                actions_performed.append(f"Executed {tool_name}({json.dumps(raw_args)})")
-                for f in result.files_changed:
-                    if f not in files_changed:
-                        files_changed.append(f)
-                self._tasks.add_step_event(
-                    task_id,
-                    f"Tool '{tool_name}' succeeded",
-                )
-                observation = json.dumps({"success": True, "output": result.output})
-            else:
-                err_msg = result.error or "Unknown tool error"
-                warnings.append(f"Tool '{tool_name}' failed: {err_msg}")
-                self._tasks.add_step_event(
-                    task_id,
-                    f"Tool '{tool_name}' failed: {err_msg}",
-                )
-                observation = json.dumps({"success": False, "error": err_msg})
-
-            emit_update()
             scratchpad.append(ChatMessage(role="assistant", content=ai_resp.content))
             scratchpad.append(
                 ChatMessage(
                     role="user",
                     content=(
-                        f"Tool observation for '{tool_name}': {observation}\n"
+                        f"Tool observation for '{tool_name}': {outcome_or_obs}\n"
                         "Decide the next step or return final_answer JSON."
                     ),
                 )
             )
 
-        # Fallback if step limit reached without final_answer
+        # Fallback if step limit reached or loop exited without final_answer
+        if not actions_performed and warnings:
+            err_summary = "; ".join(warnings)
+            self._tasks.fail_task(
+                task_id,
+                error_text=err_summary,
+                provider=last_provider,
+                model=last_model,
+                actions_performed=actions_performed,
+            )
+            emit_update()
+            return ExecutionOutcome(task_id=task_id, status=TaskStatus.FAILED, error=err_summary)
+
         warnings.append(f"Reached maximum step limit ({self._max_steps}).")
         summary = (
             "Completed available tool steps:\n" + "\n".join(f"- {a}" for a in actions_performed)
