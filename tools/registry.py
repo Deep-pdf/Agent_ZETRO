@@ -203,8 +203,12 @@ class ToolRegistry:
                 else:
                     expected_kind = (
                         "dir"
-                        if spec.name in {"list_directory", "search_files"}
-                        else ("file" if spec.name in {"read_file", "edit_text_file", "delete_file"} else "any")
+                        if spec.name in {"list_directory", "search_files", "rename_directory", "move_directory"}
+                        else (
+                            "file"
+                            if spec.name in {"read_file", "edit_text_file", "delete_file", "rename_file", "move_file"}
+                            else "any"
+                        )
                     )
                     ctx_hit = (
                         fs_context.resolve_reference(raw_path, expected_kind, permission_manager)
@@ -255,6 +259,33 @@ class ToolRegistry:
                                 target_path=raw_path,
                                 error=str(exc),
                             )
+
+            if spec.name in {"move_file", "move_directory"} and isinstance(args.get("destination_directory"), str):
+                dst_dir_raw = args["destination_directory"]
+                if path_resolver is not None:
+                    dst_res = path_resolver.resolve_existing(dst_dir_raw, expected_kind="dir", hint_text=hint_text)
+                    if dst_res.status in {"blocked", "not_found", "ambiguous"} or dst_res.resolved_path is None:
+                        return PermissionCheckResult(
+                            valid=False,
+                            needs_approval=False,
+                            operation=spec.operation_type,
+                            target_path=dst_dir_raw,
+                            error=dst_res.reason,
+                            ambiguous=(dst_res.status == "ambiguous"),
+                            candidates=tuple(str(c.path) for c in dst_res.candidates),
+                        )
+                    resolved_args["destination_directory"] = str(dst_res.resolved_path)
+                else:
+                    try:
+                        permission_manager.validate_path(dst_dir_raw)
+                    except PermissionErrorDetail as exc:
+                        return PermissionCheckResult(
+                            valid=False,
+                            needs_approval=False,
+                            operation=spec.operation_type,
+                            target_path=dst_dir_raw,
+                            error=str(exc),
+                        )
 
             if spec.name == "move_path" and isinstance(args.get("destination"), str):
                 dst_raw = args["destination"]

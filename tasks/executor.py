@@ -19,6 +19,11 @@ from security.permissions import (
     PermissionManager,
     resolve_windows_downloads_dir,
 )
+from tasks.intent import (
+    FilesystemIntent,
+    classify_filesystem_intent,
+    validate_tool_for_intent,
+)
 from tasks.manager import TaskManager
 from tasks.models import TaskStatus
 from tools.registry import ToolRegistry, ToolResult
@@ -171,7 +176,7 @@ class TaskExecutor:
         """Update the AIRouter used for planning calls."""
         self._router = router
 
-    def _build_planner_system_prompt(self) -> str:
+    def _build_planner_system_prompt(self, classified_intent: str = FilesystemIntent.GENERAL) -> str:
         tools_desc = self._tools.describe_for_prompt()
         downloads_dir = str(resolve_windows_downloads_dir())
         if self._permissions.is_global_scope:
@@ -197,11 +202,17 @@ class TaskExecutor:
 
         ctx_summary = self._fs_context.describe_for_prompt()
         ctx_block = f"Recent verified paths:\n{ctx_summary}\n" if ctx_summary else ""
+        intent_block = (
+            f"Classified Operation Intent: {classified_intent}\n"
+            if classified_intent != FilesystemIntent.GENERAL
+            else ""
+        )
 
         return (
             f"{no_think_hint}"
             "You are ZETRO, a careful Windows 10 desktop AI agent.\n"
             f"{scope_block}"
+            f"{intent_block}"
             f"{ctx_block}"
             f"User Downloads directory: {downloads_dir}\n"
             "You have access ONLY to these safe registered tools:\n"
@@ -280,6 +291,7 @@ class TaskExecutor:
         task_id: str,
         step: int,
         request_text: str,
+        classified_intent: str,
         tool_name: str,
         raw_args: dict[str, Any],
         last_provider: str,
@@ -292,7 +304,14 @@ class TaskExecutor:
         on_approval_requested: Callable[[str], None] | None,
         on_disambiguation_requested: Callable[[str, str, tuple[str, ...]], None] | None,
     ) -> str | ExecutionOutcome:
-        """Central smart path resolution, permission check, approval wait, and tool execution."""
+        """Central intent guard, smart path resolution, permission check, and tool execution."""
+        intent_ok, intent_err = validate_tool_for_intent(classified_intent, tool_name)
+        if not intent_ok:
+            warnings.append(intent_err)
+            self._tasks.add_step_event(task_id, intent_err)
+            emit_update()
+            return json.dumps({"success": False, "error": intent_err})
+
         effective_args = dict(raw_args)
         perm_check = self._tools.check_permission(
             tool_name,
@@ -415,12 +434,30 @@ class TaskExecutor:
             hint_text=request_text,
         )
         if result.success:
-            actions_performed.append(f"Executed {tool_name}({json.dumps(effective_args)})")
+            out = result.output if isinstance(result.output, dict) else {}
+            if tool_name in {"rename_file", "rename_directory", "move_file", "move_directory"}:
+                orig_p = out.get("original_path", "")
+                new_p = out.get("new_path", "")
+                ver = out.get("verification", "PASSED")
+                sha_note = " | SHA-256 unchanged" if out.get("sha256_verified") else ""
+                actions_performed.append(
+                    f"Executed {tool_name}: '{orig_p}' -> '{new_p}' (verification={ver}{sha_note})"
+                )
+                self._tasks.add_step_event(
+                    task_id,
+                    f"{tool_name} verified: '{orig_p}' -> '{new_p}' ({ver}{sha_note})",
+                )
+            elif tool_name == "edit_text_file":
+                p = out.get("path", "")
+                actions_performed.append(f"Executed edit_text_file on '{p}' (content verified)")
+                self._tasks.add_step_event(task_id, f"edit_text_file verified on '{p}'")
+            else:
+                actions_performed.append(f"Executed {tool_name}({json.dumps(effective_args)})")
+                self._tasks.add_step_event(task_id, f"Tool '{tool_name}' succeeded")
             for f in result.files_changed:
                 if f not in files_changed:
                     files_changed.append(f)
             self._record_context_from_result(tool_name, effective_args, result)
-            self._tasks.add_step_event(task_id, f"Tool '{tool_name}' succeeded")
             observation = json.dumps({"success": True, "output": result.output})
         else:
             err_msg = result.error or "Unknown tool error"
@@ -454,10 +491,13 @@ class TaskExecutor:
                 self._fs_context.record(p, "file", op)
                 if p.parent.is_dir():
                     self._fs_context.record(p.parent, "dir", op)
-        elif tool_name == "move_path" and isinstance(out.get("destination"), str):
-            p = Path(out["destination"])
-            if p.exists():
-                self._fs_context.record(p, "dir" if p.is_dir() else "file", "moved")
+        elif tool_name in {"move_path", "move_file", "move_directory", "rename_file", "rename_directory"}:
+            raw_new = out.get("new_path") or out.get("destination")
+            if isinstance(raw_new, str):
+                p = Path(raw_new)
+                if p.exists():
+                    op = "renamed" if "rename" in tool_name else "moved"
+                    self._fs_context.record(p, "dir" if p.is_dir() else "file", op)
 
     def execute(
         self,
@@ -492,8 +532,25 @@ class TaskExecutor:
         )
         emit_update()
 
+        classification = classify_filesystem_intent(request_text)
+        self._tasks.add_step_event(task_id, f"Classified operation: {classification.intent}")
+        if classification.intent == FilesystemIntent.AMBIGUOUS:
+            msg = classification.clarification_question or classification.reason
+            self._tasks.fail_task(
+                task_id,
+                error_text=msg,
+                provider=self._router.active_mode,
+                model=self._router.get_provider().model,
+                actions_performed=actions_performed,
+            )
+            emit_update()
+            return ExecutionOutcome(task_id=task_id, status=TaskStatus.FAILED, error=msg)
+
         scratchpad: list[ChatMessage] = [
-            ChatMessage(role="system", content=self._build_planner_system_prompt()),
+            ChatMessage(
+                role="system",
+                content=self._build_planner_system_prompt(classification.intent),
+            ),
             ChatMessage(role="user", content=request_text),
         ]
 
@@ -544,6 +601,7 @@ class TaskExecutor:
                         task_id=task_id,
                         step=step,
                         request_text=request_text,
+                        classified_intent=classification.intent,
                         tool_name=tc.name,
                         raw_args=tc.arguments,
                         last_provider=last_provider,
@@ -687,6 +745,7 @@ class TaskExecutor:
                 task_id=task_id,
                 step=step,
                 request_text=request_text,
+                classified_intent=classification.intent,
                 tool_name=tool_name,
                 raw_args=raw_args,
                 last_provider=last_provider,

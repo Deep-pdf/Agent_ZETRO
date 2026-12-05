@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import os
+from pathlib import Path
 import platform
 import shutil
 import sys
@@ -209,6 +211,211 @@ def _tool_edit_text_file(
     )
 
 
+def _compute_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _validate_new_leaf_name(new_name: str) -> str:
+    cleaned = (new_name or "").strip()
+    if not cleaned:
+        raise ValueError("New name cannot be empty.")
+    if "/" in cleaned or "\\" in cleaned:
+        raise ValueError("New name must be a filename/folder name only, not a path.")
+    if cleaned in {".", ".."} or any(ch in cleaned for ch in '<>:"|?*'):
+        raise ValueError(f"Invalid filename/folder name: '{cleaned}'.")
+    return cleaned
+
+
+def _tool_rename_file(
+    permission_manager: PermissionManager,
+    source_path: str,
+    new_name: str,
+) -> ToolResult:
+    src = permission_manager.validate_path(source_path)
+    if not src.exists():
+        return ToolResult(success=False, error=f"Source file not found: {src}")
+    if not src.is_file():
+        return ToolResult(success=False, error=f"Source is not a file: {src}")
+
+    clean_name = _validate_new_leaf_name(new_name)
+    if src.suffix and not Path(clean_name).suffix:
+        clean_name = f"{clean_name}{src.suffix}"
+
+    _ = permission_manager.validate_path(str(src.parent / clean_name))
+    dst = src.parent / clean_name
+    case_only = src.name.lower() == dst.name.lower() and src.name != dst.name
+    if dst.exists() and not case_only:
+        return ToolResult(success=False, error=f"Destination file already exists: {dst}")
+    if src.name == dst.name:
+        return ToolResult(success=False, error=f"Source and destination names are identical: {dst.name}")
+
+    orig_name = src.name
+    orig_path = str(src)
+    sha_before = _compute_sha256(src)
+    stat_before = src.stat()
+
+    src.rename(dst)
+
+    if not dst.is_file():
+        return ToolResult(success=False, error=f"Rename verification failed: '{dst}' does not exist.")
+    if not case_only and Path(orig_path).exists():
+        return ToolResult(success=False, error=f"Rename verification failed: old path '{orig_path}' still exists.")
+
+    sha_after = _compute_sha256(dst)
+    if sha_after != sha_before:
+        return ToolResult(
+            success=False,
+            error=f"Content integrity verification failed after rename (SHA-256 mismatch for '{dst}').",
+        )
+
+    stat_after = dst.stat()
+    same_inode = (
+        stat_before.st_ino != 0
+        and stat_before.st_ino == stat_after.st_ino
+        and stat_before.st_dev == stat_after.st_dev
+    )
+    return ToolResult(
+        success=True,
+        output={
+            "original_filename": orig_name,
+            "new_filename": dst.name,
+            "original_path": orig_path,
+            "new_path": str(dst),
+            "sha256": sha_after,
+            "sha256_verified": True,
+            "same_inode": same_inode,
+            "verification": "PASSED",
+        },
+        files_changed=(str(dst),),
+    )
+
+
+def _tool_rename_directory(
+    permission_manager: PermissionManager,
+    source_path: str,
+    new_name: str,
+) -> ToolResult:
+    src = permission_manager.validate_path(source_path)
+    if not src.exists():
+        return ToolResult(success=False, error=f"Source directory not found: {src}")
+    if not src.is_dir():
+        return ToolResult(success=False, error=f"Source is not a directory: {src}")
+
+    clean_name = _validate_new_leaf_name(new_name)
+    _ = permission_manager.validate_path(str(src.parent / clean_name))
+    dst = src.parent / clean_name
+    case_only = src.name.lower() == dst.name.lower() and src.name != dst.name
+    if dst.exists() and not case_only:
+        return ToolResult(success=False, error=f"Destination directory already exists: {dst}")
+    if src.name == dst.name:
+        return ToolResult(success=False, error=f"Source and destination names are identical: {dst.name}")
+
+    orig_name = src.name
+    orig_path = str(src)
+    src.rename(dst)
+
+    if not dst.is_dir():
+        return ToolResult(success=False, error=f"Directory rename verification failed: '{dst}' does not exist.")
+    if not case_only and Path(orig_path).exists():
+        return ToolResult(success=False, error=f"Directory rename verification failed: '{orig_path}' still exists.")
+
+    return ToolResult(
+        success=True,
+        output={
+            "original_name": orig_name,
+            "new_name": dst.name,
+            "original_path": orig_path,
+            "new_path": str(dst),
+            "verification": "PASSED",
+        },
+        files_changed=(str(dst),),
+    )
+
+
+def _tool_move_file(
+    permission_manager: PermissionManager,
+    source_path: str,
+    destination_directory: str,
+    overwrite: bool = False,
+) -> ToolResult:
+    src = permission_manager.validate_path(source_path)
+    dest_dir = permission_manager.validate_path(destination_directory)
+    if not src.is_file():
+        return ToolResult(success=False, error=f"Source file not found: {src}")
+    if not dest_dir.is_dir():
+        return ToolResult(success=False, error=f"Destination directory not found: {dest_dir}")
+
+    dst = permission_manager.validate_path(str(dest_dir / src.name))
+    if dst.exists() and not overwrite:
+        return ToolResult(success=False, error=f"Destination file already exists: {dst}")
+
+    orig_path = str(src)
+    sha_before = _compute_sha256(src)
+    shutil.move(str(src), str(dst))
+    if not dst.is_file() or Path(orig_path).exists():
+        return ToolResult(success=False, error=f"File move verification failed: '{orig_path}' -> '{dst}'.")
+    sha_after = _compute_sha256(dst)
+    if sha_after != sha_before:
+        return ToolResult(success=False, error=f"SHA-256 verification failed after moving '{dst}'.")
+
+    return ToolResult(
+        success=True,
+        output={
+            "original_path": orig_path,
+            "new_path": str(dst),
+            "sha256": sha_after,
+            "sha256_verified": True,
+            "verification": "PASSED",
+        },
+        files_changed=(str(dst),),
+    )
+
+
+def _tool_move_directory(
+    permission_manager: PermissionManager,
+    source_path: str,
+    destination_directory: str,
+    overwrite: bool = False,
+) -> ToolResult:
+    src = permission_manager.validate_path(source_path)
+    dest_dir = permission_manager.validate_path(destination_directory)
+    if not src.is_dir():
+        return ToolResult(success=False, error=f"Source directory not found: {src}")
+    if not dest_dir.is_dir():
+        return ToolResult(success=False, error=f"Destination directory not found: {dest_dir}")
+    try:
+        dest_dir.relative_to(src)
+        return ToolResult(success=False, error="Cannot move a directory inside itself.")
+    except ValueError:
+        pass
+
+    dst = permission_manager.validate_path(str(dest_dir / src.name))
+    if dst.exists() and not overwrite:
+        return ToolResult(success=False, error=f"Destination directory already exists: {dst}")
+
+    orig_path = str(src)
+    shutil.move(str(src), str(dst))
+    if not dst.is_dir() or Path(orig_path).exists():
+        return ToolResult(success=False, error=f"Directory move verification failed: '{orig_path}' -> '{dst}'.")
+
+    return ToolResult(
+        success=True,
+        output={
+            "original_path": orig_path,
+            "new_path": str(dst),
+            "verification": "PASSED",
+        },
+        files_changed=(str(dst),),
+    )
+
+
 def _tool_move_path(
     permission_manager: PermissionManager,
     source: str,
@@ -370,6 +577,60 @@ def create_default_registry() -> ToolRegistry:
             operation_type=FileOperation.MODIFY,
             path_arg_name="path",
             handler=_tool_edit_text_file,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="rename_file",
+            description="Rename an existing file in place without modifying its contents.",
+            parameters=(
+                ToolParameter("source_path", str, required=True, description="Existing file path"),
+                ToolParameter("new_name", str, required=True, description="New filename (not a full path)"),
+            ),
+            operation_type=FileOperation.MOVE,
+            path_arg_name="source_path",
+            handler=_tool_rename_file,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="rename_directory",
+            description="Rename an existing directory in place.",
+            parameters=(
+                ToolParameter("source_path", str, required=True, description="Existing directory path"),
+                ToolParameter("new_name", str, required=True, description="New folder name"),
+            ),
+            operation_type=FileOperation.MOVE,
+            path_arg_name="source_path",
+            handler=_tool_rename_directory,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="move_file",
+            description="Move a file into an existing destination directory without changing its content.",
+            parameters=(
+                ToolParameter("source_path", str, required=True, description="Existing file path"),
+                ToolParameter("destination_directory", str, required=True, description="Target directory path"),
+                ToolParameter("overwrite", bool, required=False, description="Allow overwrite", default=False),
+            ),
+            operation_type=FileOperation.MOVE,
+            path_arg_name="source_path",
+            handler=_tool_move_file,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="move_directory",
+            description="Move a directory into another existing directory.",
+            parameters=(
+                ToolParameter("source_path", str, required=True, description="Existing directory path"),
+                ToolParameter("destination_directory", str, required=True, description="Target parent directory"),
+                ToolParameter("overwrite", bool, required=False, description="Allow overwrite", default=False),
+            ),
+            operation_type=FileOperation.MOVE,
+            path_arg_name="source_path",
+            handler=_tool_move_directory,
         )
     )
     registry.register(
