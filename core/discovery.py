@@ -280,9 +280,10 @@ def verify_openai(
     api_key: str | None,
     model: str,
     client: Any | None = None,
-    timeout: float = 5.0,
+    timeout: float = 8.0,
+    probe_generation: bool = True,
 ) -> ProviderStatus:
-    """Verify OpenAI API key and connectivity with a lightweight model retrieve call."""
+    """Verify OpenAI API key, model availability, and minimal live response."""
     cleaned_key = api_key.strip() if api_key else ""
     cleaned_model = model.strip()
 
@@ -310,11 +311,17 @@ def verify_openai(
             else openai.OpenAI(api_key=cleaned_key, timeout=timeout, max_retries=0)
         )
         active_client.models.retrieve(cleaned_model)
+        if probe_generation:
+            active_client.responses.create(
+                model=cleaned_model,
+                input="Reply with OK",
+                max_output_tokens=16,
+            )
         return ProviderStatus(
             provider="openai",
             status=ConnectionStatus.CONNECTED,
             model=cleaned_model,
-            detail="OpenAI API verified.",
+            detail="OpenAI API verified (minimal request succeeded).",
             available_models=(cleaned_model,),
         )
     except openai.AuthenticationError:
@@ -323,6 +330,14 @@ def verify_openai(
             status=ConnectionStatus.AUTHENTICATION_FAILED,
             model=cleaned_model,
             detail="OpenAI authentication failed (invalid API key).",
+            available_models=(cleaned_model,),
+        )
+    except openai.PermissionDeniedError as exc:
+        return ProviderStatus(
+            provider="openai",
+            status=ConnectionStatus.AUTHENTICATION_FAILED,
+            model=cleaned_model,
+            detail=f"OpenAI permission denied ({getattr(exc, 'message', '') or 'check permissions'}).",
             available_models=(cleaned_model,),
         )
     except openai.RateLimitError:
@@ -347,6 +362,14 @@ def verify_openai(
             status=ConnectionStatus.ERROR,
             model=cleaned_model,
             detail=f"OpenAI model '{cleaned_model}' not found.",
+            available_models=(cleaned_model,),
+        )
+    except openai.BadRequestError as exc:
+        return ProviderStatus(
+            provider="openai",
+            status=ConnectionStatus.ERROR,
+            model=cleaned_model,
+            detail=f"OpenAI rejected verification request ({getattr(exc, 'message', '') or 'HTTP 400'}).",
             available_models=(cleaned_model,),
         )
     except Exception as exc:

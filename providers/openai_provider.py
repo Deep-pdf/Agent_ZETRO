@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Sequence
 
+import openai
 from openai import OpenAI, OpenAIError
 
 from providers.base_provider import (
@@ -14,6 +16,12 @@ from providers.base_provider import (
     ProviderResponse,
     ToolCall,
 )
+
+_KEY_REDACT_RE = re.compile(r"sk-[A-Za-z0-9_\-]{8,}")
+
+
+def _sanitize_error_text(text: str) -> str:
+    return _KEY_REDACT_RE.sub("sk-***REDACTED***", (text or "").strip())
 
 
 class OpenAIProvider(BaseProvider):
@@ -40,6 +48,10 @@ class OpenAIProvider(BaseProvider):
     def model(self) -> str:
         """Return configured OpenAI model name."""
         return self._model
+
+    def supports_tools(self) -> bool:
+        """OpenAI Responses API models support native function calling."""
+        return True
 
     def _get_client(self) -> Any:
         """Lazily construct the OpenAI client when needed."""
@@ -78,9 +90,14 @@ class OpenAIProvider(BaseProvider):
         return converted or None
 
     @staticmethod
-    def _convert_messages(messages: Sequence[ChatMessage]) -> list[dict[str, Any]]:
+    def _convert_messages(messages: Sequence[ChatMessage]) -> tuple[str | None, list[dict[str, Any]]]:
+        system_parts: list[str] = []
         payload: list[dict[str, Any]] = []
         for msg in messages:
+            if msg.role == "system":
+                if msg.content.strip():
+                    system_parts.append(msg.content.strip())
+                continue
             if msg.role == "tool":
                 payload.append(
                     {
@@ -101,7 +118,42 @@ class OpenAIProvider(BaseProvider):
                     )
             else:
                 payload.append({"role": msg.role, "content": msg.content})
-        return payload
+        instructions = "\n\n".join(system_parts) if system_parts else None
+        return instructions, payload
+
+    def _format_openai_error(self, exc: OpenAIError) -> ProviderError:
+        """Map OpenAI SDK exceptions to accurate, secret-free ProviderError messages."""
+        detail = _sanitize_error_text(str(getattr(exc, "message", None) or str(exc)))
+        if isinstance(exc, openai.AuthenticationError):
+            return ProviderError(
+                "OpenAI authentication failed (invalid API key). Verify OPENAI_API_KEY in your .env file."
+            )
+        if isinstance(exc, openai.PermissionDeniedError):
+            return ProviderError(f"OpenAI permission denied: {detail or 'Check account permissions.'}")
+        if isinstance(exc, openai.NotFoundError):
+            return ProviderError(
+                f"OpenAI model '{self._model}' is unavailable or not found. Verify OPENAI_MODEL in your .env file."
+            )
+        if isinstance(exc, openai.RateLimitError):
+            low = detail.lower()
+            if "quota" in low or "billing" in low:
+                return ProviderError(f"OpenAI quota exceeded (HTTP 429): {detail}")
+            return ProviderError(f"OpenAI rate limit reached (HTTP 429): {detail or 'Retry shortly.'}")
+        if isinstance(exc, openai.BadRequestError):
+            return ProviderError(f"OpenAI request rejected (HTTP 400): {detail or 'Invalid request.'}")
+        if isinstance(exc, (openai.APIConnectionError, openai.APITimeoutError)):
+            return ProviderError(
+                "Network error or timeout while contacting OpenAI API. Check your internet connection."
+            )
+        if isinstance(exc, openai.InternalServerError):
+            return ProviderError("OpenAI service is temporarily unavailable (5xx). Please try again.")
+        return ProviderError(
+            f"OpenAI request failed ({type(exc).__name__}): {detail or 'Check network, model, and API key.'}"
+        )
+
+    def test_connection(self) -> ProviderResponse:
+        """Make a real minimal request to verify OpenAI API connectivity and model execution."""
+        return self.generate([ChatMessage(role="user", content="Reply with exactly: OK")])
 
     def generate(self, messages: Sequence[ChatMessage]) -> ProviderResponse:
         """Send conversation messages to the OpenAI Responses API."""
@@ -117,18 +169,23 @@ class OpenAIProvider(BaseProvider):
             raise ProviderError("Cannot generate a response from empty messages.")
 
         client = self._get_client()
-        payload = self._convert_messages(messages)
+        instructions, payload = self._convert_messages(messages)
+        if not payload:
+            raise ProviderError("Cannot generate a response without at least one user message.")
         openai_tools = self._convert_tools(tools)
 
         try:
             kwargs: dict[str, Any] = {"model": self._model, "input": payload}
+            if instructions:
+                kwargs["instructions"] = instructions
             if openai_tools:
                 kwargs["tools"] = openai_tools
             response = client.responses.create(**kwargs)
         except OpenAIError as exc:
+            raise self._format_openai_error(exc) from exc
+        except (TimeoutError, ConnectionError, OSError) as exc:
             raise ProviderError(
-                f"OpenAI request failed ({type(exc).__name__}). "
-                "Check your network connection, model name, and API key."
+                f"Network error contacting OpenAI ({type(exc).__name__})."
             ) from exc
         except Exception as exc:
             raise ProviderError(
