@@ -215,7 +215,17 @@ class ToolRegistry:
                         if spec.name in {"list_directory", "search_files", "rename_directory", "move_directory"}
                         else (
                             "file"
-                            if spec.name in {"read_file", "edit_text_file", "delete_file", "rename_file", "move_file"}
+                            if spec.name
+                            in {
+                                "read_file",
+                                "edit_text_file",
+                                "overwrite_file",
+                                "append_file",
+                                "delete_file",
+                                "rename_file",
+                                "move_file",
+                                "copy_file",
+                            }
                             else "any"
                         )
                     )
@@ -269,7 +279,9 @@ class ToolRegistry:
                                 error=str(exc),
                             )
 
-            if spec.name in {"move_file", "move_directory"} and isinstance(args.get("destination_directory"), str):
+            if spec.name in {"move_file", "move_directory", "copy_file"} and isinstance(
+                args.get("destination_directory"), str
+            ):
                 dst_dir_raw = args["destination_directory"]
                 if path_resolver is not None:
                     dst_res = path_resolver.resolve_existing(dst_dir_raw, expected_kind="dir", hint_text=hint_text)

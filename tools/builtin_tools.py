@@ -174,31 +174,26 @@ def _tool_create_text_file(
 def _tool_edit_text_file(
     permission_manager: PermissionManager,
     path: str,
-    target_text: str = "",
-    replacement_text: str = "",
-    new_content: str = "",
+    target_text: str,
+    replacement_text: str,
 ) -> ToolResult:
+    """Replace an exact existing text section inside a supported text file."""
     target = permission_manager.validate_path(path)
     if not target.is_file():
         return ToolResult(success=False, error=f"File not found (will not create a new file): {target}")
     suffix = target.suffix.lower()
     if suffix and suffix not in SUPPORTED_TEXT_EXTENSIONS:
         return ToolResult(success=False, error=f"Unsupported file extension '{suffix}'.")
-
-    original = target.read_text(encoding="utf-8")
-    if new_content:
-        updated = new_content
-    elif not target_text and replacement_text:
-        updated = replacement_text
-    elif target_text:
-        if target_text not in original:
-            return ToolResult(success=False, error=f"Target text not found in '{target}'.")
-        updated = original.replace(target_text, replacement_text, 1)
-    else:
+    if not target_text:
         return ToolResult(
             success=False,
-            error="Provide either 'new_content' or ('target_text' and 'replacement_text').",
+            error="target_text is required for partial replacement. Use overwrite_file to replace entire file contents.",
         )
+
+    original = target.read_text(encoding="utf-8")
+    if target_text not in original:
+        return ToolResult(success=False, error=f"Target text '{target_text}' not found in '{target}'.")
+    updated = original.replace(target_text, replacement_text, 1)
 
     target.write_text(updated, encoding="utf-8")
     verified = target.read_text(encoding="utf-8")
@@ -208,6 +203,115 @@ def _tool_edit_text_file(
         success=True,
         output={"path": str(target), "edited": True, "verified_content": verified},
         files_changed=(str(target),),
+    )
+
+
+def _tool_overwrite_file(
+    permission_manager: PermissionManager,
+    path: str,
+    new_content: str,
+) -> ToolResult:
+    """Replace the entire contents of an existing supported text file and verify."""
+    target = permission_manager.validate_path(path)
+    if not target.exists():
+        return ToolResult(success=False, error=f"File not found (will not create a new file): {target}")
+    if not target.is_file():
+        return ToolResult(success=False, error=f"Target is not a regular file: {target}")
+    suffix = target.suffix.lower()
+    if suffix and suffix not in SUPPORTED_TEXT_EXTENSIONS:
+        return ToolResult(success=False, error=f"Unsupported file extension '{suffix}'.")
+
+    previous = target.read_text(encoding="utf-8")
+    target.write_text(new_content, encoding="utf-8")
+    verified = target.read_text(encoding="utf-8")
+    if verified != new_content:
+        return ToolResult(success=False, error=f"Overwrite verification failed for '{target}'.")
+    return ToolResult(
+        success=True,
+        output={
+            "path": str(target),
+            "overwritten": True,
+            "previous_bytes": len(previous.encode("utf-8")),
+            "new_bytes": len(new_content.encode("utf-8")),
+            "sha256": _compute_sha256(target),
+            "verified_content": verified,
+        },
+        files_changed=(str(target),),
+    )
+
+
+def _tool_append_file(
+    permission_manager: PermissionManager,
+    path: str,
+    content: str,
+) -> ToolResult:
+    """Append text to the end of an existing supported text file and verify."""
+    target = permission_manager.validate_path(path)
+    if not target.is_file():
+        return ToolResult(success=False, error=f"File not found: {target}")
+    suffix = target.suffix.lower()
+    if suffix and suffix not in SUPPORTED_TEXT_EXTENSIONS:
+        return ToolResult(success=False, error=f"Unsupported file extension '{suffix}'.")
+
+    original = target.read_text(encoding="utf-8")
+    updated = original + content
+    target.write_text(updated, encoding="utf-8")
+    verified = target.read_text(encoding="utf-8")
+    if verified != updated:
+        return ToolResult(success=False, error=f"Append verification failed for '{target}'.")
+    return ToolResult(
+        success=True,
+        output={"path": str(target), "appended": True, "verified_content": verified},
+        files_changed=(str(target),),
+    )
+
+
+def _tool_copy_file(
+    permission_manager: PermissionManager,
+    source_path: str,
+    destination_directory: str,
+    new_name: str = "",
+    overwrite: bool = False,
+) -> ToolResult:
+    """Copy an existing file into `destination_directory` and verify SHA-256 integrity."""
+    src = permission_manager.validate_path(source_path)
+    dest_dir = permission_manager.validate_path(destination_directory)
+    if not src.is_file():
+        return ToolResult(success=False, error=f"Source file not found: {src}")
+    if not dest_dir.is_dir():
+        return ToolResult(success=False, error=f"Destination directory not found: {dest_dir}")
+
+    leaf = _validate_new_leaf_name(new_name) if new_name.strip() else src.name
+    if new_name.strip() and src.suffix and not Path(leaf).suffix:
+        leaf = f"{leaf}{src.suffix}"
+
+    _ = permission_manager.validate_path(str(dest_dir / leaf))
+    dst = dest_dir / leaf
+    if dst.exists() and not overwrite:
+        return ToolResult(success=False, error=f"Destination file already exists: {dst}")
+
+    sha_before = _compute_sha256(src)
+    shutil.copy2(str(src), str(dst))
+
+    if not dst.is_file():
+        return ToolResult(success=False, error=f"Copy verification failed: '{dst}' does not exist.")
+    if not src.is_file():
+        return ToolResult(success=False, error=f"Source file missing after copy: '{src}'.")
+    sha_after = _compute_sha256(dst)
+    if sha_after != sha_before:
+        return ToolResult(success=False, error=f"Copy integrity verification failed (SHA-256 mismatch for '{dst}').")
+
+    return ToolResult(
+        success=True,
+        output={
+            "source_path": str(src),
+            "destination_path": str(dst),
+            "filename": dst.name,
+            "sha256": sha_after,
+            "sha256_verified": True,
+            "verification": "PASSED",
+        },
+        files_changed=(str(dst),),
     )
 
 
@@ -564,19 +668,56 @@ def create_default_registry() -> ToolRegistry:
     registry.register(
         ToolSpec(
             name="edit_text_file",
-            description=(
-                "Edit an existing supported text file. Provide 'new_content' to replace the whole file, "
-                "or 'target_text' + 'replacement_text' for a targeted replacement."
-            ),
+            description="Replace a specific existing section of text (target_text -> replacement_text) inside an existing file.",
             parameters=(
                 ToolParameter("path", str, required=True, description="Target file path"),
-                ToolParameter("target_text", str, required=False, description="Exact existing text to replace", default=""),
-                ToolParameter("replacement_text", str, required=False, description="Replacement text", default=""),
-                ToolParameter("new_content", str, required=False, description="Full new content for the file", default=""),
+                ToolParameter("target_text", str, required=True, description="Exact existing text to replace"),
+                ToolParameter("replacement_text", str, required=True, description="Replacement text"),
             ),
             operation_type=FileOperation.MODIFY,
             path_arg_name="path",
             handler=_tool_edit_text_file,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="overwrite_file",
+            description="Replace the entire contents of an existing supported text file with new_content.",
+            parameters=(
+                ToolParameter("path", str, required=True, description="Existing file path"),
+                ToolParameter("new_content", str, required=True, description="Complete new file contents"),
+            ),
+            operation_type=FileOperation.OVERWRITE,
+            path_arg_name="path",
+            handler=_tool_overwrite_file,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="append_file",
+            description="Append text content to the end of an existing supported text file.",
+            parameters=(
+                ToolParameter("path", str, required=True, description="Existing file path"),
+                ToolParameter("content", str, required=True, description="Text content to append"),
+            ),
+            operation_type=FileOperation.MODIFY,
+            path_arg_name="path",
+            handler=_tool_append_file,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="copy_file",
+            description="Copy an existing file into destination_directory while preserving filename and verifying SHA-256.",
+            parameters=(
+                ToolParameter("source_path", str, required=True, description="Existing source file path"),
+                ToolParameter("destination_directory", str, required=True, description="Target directory path"),
+                ToolParameter("new_name", str, required=False, description="Optional new filename", default=""),
+                ToolParameter("overwrite", bool, required=False, description="Allow overwriting existing destination", default=False),
+            ),
+            operation_type=FileOperation.CREATE_FILE,
+            path_arg_name="source_path",
+            handler=_tool_copy_file,
         )
     )
     registry.register(

@@ -13,7 +13,12 @@ class FilesystemIntent:
     RENAME_DIRECTORY = "RENAME_DIRECTORY"
     MOVE_FILE = "MOVE_FILE"
     MOVE_DIRECTORY = "MOVE_DIRECTORY"
-    EDIT_FILE_CONTENT = "EDIT_FILE_CONTENT"
+    EDIT_TEXT_REPLACE = "EDIT_TEXT_REPLACE"
+    EDIT_FILE_CONTENT = EDIT_TEXT_REPLACE  # backward-compatible alias
+    OVERWRITE_FILE = "OVERWRITE_FILE"
+    APPEND_FILE = "APPEND_FILE"
+    COPY_FILE = "COPY_FILE"
+    OVERWRITE_AND_COPY = "OVERWRITE_AND_COPY"
     CREATE_FILE = "CREATE_FILE"
     CREATE_DIRECTORY = "CREATE_DIRECTORY"
     DELETE_FILE = "DELETE_FILE"
@@ -31,6 +36,7 @@ class IntentClassification:
     intent: str
     reason: str
     clarification_question: str = ""
+    sub_operations: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -42,6 +48,7 @@ class OperationSpec:
     new_name: str | None = None
     target_path: str | None = None
     allowed_tools: tuple[str, ...] = ()
+    sub_operations: tuple[str, ...] = ()
     reason: str = ""
     clarification_question: str = ""
 
@@ -51,6 +58,7 @@ class OperationSpec:
             "source_path": self.source_path,
             "new_name": self.new_name,
             "target_path": self.target_path,
+            "sub_operations": list(self.sub_operations),
         }
 
 
@@ -61,7 +69,11 @@ OPERATION_ALLOWED_TOOLS: dict[str, tuple[str, ...]] = {
     FilesystemIntent.RENAME_DIRECTORY: ("rename_directory", *_READ_ONLY_DISCOVERY),
     FilesystemIntent.MOVE_FILE: ("move_file", "move_path", *_READ_ONLY_DISCOVERY),
     FilesystemIntent.MOVE_DIRECTORY: ("move_directory", "move_path", *_READ_ONLY_DISCOVERY),
-    FilesystemIntent.EDIT_FILE_CONTENT: ("edit_text_file", "read_file", *_READ_ONLY_DISCOVERY),
+    FilesystemIntent.EDIT_TEXT_REPLACE: ("edit_text_file", "read_file", *_READ_ONLY_DISCOVERY),
+    FilesystemIntent.OVERWRITE_FILE: ("overwrite_file", "read_file", *_READ_ONLY_DISCOVERY),
+    FilesystemIntent.APPEND_FILE: ("append_file", "read_file", *_READ_ONLY_DISCOVERY),
+    FilesystemIntent.COPY_FILE: ("copy_file", "read_file", *_READ_ONLY_DISCOVERY),
+    FilesystemIntent.OVERWRITE_AND_COPY: ("overwrite_file", "copy_file", "read_file", *_READ_ONLY_DISCOVERY),
     FilesystemIntent.CREATE_FILE: ("create_text_file", "create_directory", *_READ_ONLY_DISCOVERY),
     FilesystemIntent.CREATE_DIRECTORY: ("create_directory", *_READ_ONLY_DISCOVERY),
     FilesystemIntent.DELETE_FILE: ("delete_file", *_READ_ONLY_DISCOVERY),
@@ -89,6 +101,24 @@ def _targets_directory(low: str) -> bool:
     return False
 
 
+def _is_overwrite_phrase(low: str) -> bool:
+    overwrite_patterns = (
+        r"\bchange\s+(the\s+)?(text|content|contents|body)\b",
+        r"\b(replace|overwrite|rewrite)\s+(everything|all|the\s+entire|the\s+whole|the\s+content|the\s+contents)\b",
+        r"\brewrite\b",
+        r"\bchange\s+.+\s+to\s+say\b",
+        r"\binside\s+.+\b(change|replace|set)\s+(the\s+)?(text|content|contents)\b",
+    )
+    return any(re.search(pat, low) for pat in overwrite_patterns)
+
+
+def _is_copy_phrase(low: str) -> bool:
+    return bool(
+        re.search(r"\b(create|make|save)\s+(a\s+)?copy\b", low)
+        or re.search(r"\bcopy\b.+\b(to|into|inside)\b", low)
+    )
+
+
 def classify_filesystem_intent(request_text: str) -> IntentClassification:
     """Classify a user request into an explicit filesystem operation intent."""
     text = (request_text or "").strip()
@@ -96,21 +126,45 @@ def classify_filesystem_intent(request_text: str) -> IntentClassification:
     if not low:
         return IntentClassification(FilesystemIntent.GENERAL, "Empty request.")
 
-    # 1. Explicit text/content modification (explicit content keywords take priority)
-    explicit_content_patterns = (
-        r"\bchange\s+(the\s+)?(text|content|contents|body)\b",
-        r"\b(replace|update|modify|edit|rewrite|append)\s+(the\s+)?(text|content|contents|lines?|body)\b",
-        r"\bchange\s+.+\s+to\s+say\b",
-        r"\brewrite\b",
-        r"\binside\s+.+\b(change|replace|edit|update|set)\s+(the\s+)?(text|content|contents)\b",
-    )
-    if any(re.search(pat, low) for pat in explicit_content_patterns):
+    # 1. Compound sequential update + copy (e.g. "Change the content of yo yo to ... and create a copy ... inside Documents")
+    if _is_overwrite_phrase(low) and _is_copy_phrase(low):
         return IntentClassification(
-            FilesystemIntent.EDIT_FILE_CONTENT,
-            "Request specifies modifying file text/content.",
+            FilesystemIntent.OVERWRITE_AND_COPY,
+            "Request specifies overwriting a file and then copying it to a destination.",
+            sub_operations=(FilesystemIntent.OVERWRITE_FILE, FilesystemIntent.COPY_FILE),
         )
 
-    # 2. Explicit rename / filename change (even if 'change', 'update', or 'modify' is used)
+    # 2. Explicit append
+    if re.search(r"\b(append|add\s+.+\s+to\s+the\s+end\s+of)\b", low):
+        return IntentClassification(
+            FilesystemIntent.APPEND_FILE,
+            "Request specifies appending text to an existing file.",
+        )
+
+    # 3. Partial text replacement (e.g. "Replace the word old with new in test.txt")
+    if re.search(r"\breplace\s+(the\s+)?(word|phrase|text|line|string)\b.+\bwith\b", low) or re.search(
+        r"\breplace\s+['\"].+['\"]\s+with\b", low
+    ):
+        return IntentClassification(
+            FilesystemIntent.EDIT_TEXT_REPLACE,
+            "Request specifies replacing a specific section of text inside a file.",
+        )
+
+    # 4. Full-file overwrite
+    if _is_overwrite_phrase(low):
+        return IntentClassification(
+            FilesystemIntent.OVERWRITE_FILE,
+            "Request specifies replacing the entire contents of a file.",
+        )
+
+    # 5. Explicit copy without editing
+    if _is_copy_phrase(low):
+        return IntentClassification(
+            FilesystemIntent.COPY_FILE,
+            "Request specifies copying a file to another directory.",
+        )
+
+    # 6. Explicit rename / filename change (even if 'change', 'update', or 'modify' is used)
     rename_patterns = (
         r"\brename\b",
         r"\b(change|update|modify|edit|set)\s+(the\s+)?(file\s*name|filename|name\s+of)\b",
@@ -129,14 +183,14 @@ def classify_filesystem_intent(request_text: str) -> IntentClassification:
             "Request specifies renaming a file without modifying contents.",
         )
 
-    # 3. Generic edit/modify/update file (when no rename or move keywords are present)
-    if re.search(r"\b(edit|rewrite|modify)\s+(the\s+)?(file|script|document)\b", low):
+    # 7. Generic edit/modify file -> partial edit
+    if re.search(r"\b(edit|modify)\s+(the\s+)?(file|script|document)\b", low):
         return IntentClassification(
-            FilesystemIntent.EDIT_FILE_CONTENT,
+            FilesystemIntent.EDIT_TEXT_REPLACE,
             "Request specifies editing a file's contents.",
         )
 
-    # 4. Ambiguous "change the file <name>" without specifying name vs content
+    # 8. Ambiguous "change the file <name>" without specifying name vs content
     if re.search(r"^\s*change\s+(the\s+)?file\b", low) and not re.search(
         r"\b(text|content|contents|name|filename)\b", low
     ):
@@ -149,7 +203,7 @@ def classify_filesystem_intent(request_text: str) -> IntentClassification:
             ),
         )
 
-    # 5. Explicit move
+    # 9. Explicit move
     if re.search(r"\bmove\b", low) and re.search(r"\b(to|into|inside)\b", low):
         if _targets_directory(low):
             return IntentClassification(
@@ -161,14 +215,14 @@ def classify_filesystem_intent(request_text: str) -> IntentClassification:
             "Request specifies moving a file.",
         )
 
-    # 6. Delete
+    # 10. Delete
     if re.search(r"\b(delete|remove|erase)\b", low) and not re.search(r"\b(text|line|content)\b", low):
         return IntentClassification(
             FilesystemIntent.DELETE_FILE,
             "Request specifies deleting a file.",
         )
 
-    # 7. Create
+    # 11. Create
     if re.search(r"\b(create|make|new)\b", low):
         if _targets_directory(low) and not re.search(r"\b(create|make)\s+(a\s+)?(text\s+)?file\b", low):
             return IntentClassification(
@@ -181,7 +235,7 @@ def classify_filesystem_intent(request_text: str) -> IntentClassification:
                 "Request specifies creating a file.",
             )
 
-    # 8. Read / List / Search
+    # 12. Read / List / Search
     if re.search(r"\b(read|show\s+contents|cat|print\s+contents)\b", low):
         return IntentClassification(FilesystemIntent.READ_FILE, "Request specifies reading a file.")
     if re.search(r"\b(list|show\s+files|ls|dir)\b", low):
@@ -199,6 +253,7 @@ def build_operation_spec(request_text: str) -> OperationSpec:
     return OperationSpec(
         operation=cls.intent,
         allowed_tools=allowed,
+        sub_operations=cls.sub_operations,
         reason=cls.reason,
         clarification_question=cls.clarification_question,
     )

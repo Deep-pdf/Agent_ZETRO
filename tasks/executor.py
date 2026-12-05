@@ -211,6 +211,11 @@ class TaskExecutor:
             if op_spec.operation != FilesystemIntent.GENERAL and op_spec.allowed_tools
             else ""
         )
+        if op_spec.operation == FilesystemIntent.OVERWRITE_AND_COPY:
+            intent_block += (
+                "Sequential Plan: (1) Call overwrite_file on the source file first. "
+                "(2) Only after overwrite_file succeeds, call copy_file to copy the updated file to the destination directory.\n"
+            )
 
         return (
             f"{no_think_hint}"
@@ -303,6 +308,7 @@ class TaskExecutor:
         actions_performed: list[str],
         files_changed: list[str],
         warnings: list[str],
+        succeeded_tools: list[str],
         cancel_evt: threading.Event,
         emit_update: Callable[[], None],
         on_approval_requested: Callable[[str], None] | None,
@@ -329,6 +335,17 @@ class TaskExecutor:
             self._tasks.add_step_event(task_id, intent_err)
             emit_update()
             return json.dumps({"success": False, "error": intent_err})
+
+        if (
+            op_spec.operation == FilesystemIntent.OVERWRITE_AND_COPY
+            and tool_name == "copy_file"
+            and "overwrite_file" not in succeeded_tools
+        ):
+            seq_err = "Sequential order error: overwrite_file must succeed before copy_file can run."
+            warnings.append(seq_err)
+            self._tasks.add_step_event(task_id, seq_err)
+            emit_update()
+            return json.dumps({"success": False, "error": seq_err})
 
         effective_args = dict(raw_args)
         perm_check = self._tools.check_permission(
@@ -465,13 +482,23 @@ class TaskExecutor:
                     task_id,
                     f"{tool_name} verified: '{orig_p}' -> '{new_p}' ({ver}{sha_note})",
                 )
-            elif tool_name == "edit_text_file":
+            elif tool_name in {"edit_text_file", "overwrite_file", "append_file"}:
                 p = out.get("path", "")
-                actions_performed.append(f"Executed edit_text_file on '{p}' (content verified)")
-                self._tasks.add_step_event(task_id, f"edit_text_file verified on '{p}'")
+                actions_performed.append(f"Executed {tool_name} on '{p}' (content verified)")
+                self._tasks.add_step_event(task_id, f"{tool_name} verified on '{p}'")
+            elif tool_name == "copy_file":
+                src_p = out.get("source_path", "")
+                dst_p = out.get("destination_path", "")
+                actions_performed.append(
+                    f"Executed copy_file: '{src_p}' -> '{dst_p}' (SHA-256 verified)"
+                )
+                self._tasks.add_step_event(
+                    task_id, f"copy_file verified: '{src_p}' -> '{dst_p}'"
+                )
             else:
                 actions_performed.append(f"Executed {tool_name}({json.dumps(effective_args)})")
                 self._tasks.add_step_event(task_id, f"Tool '{tool_name}' succeeded")
+            succeeded_tools.append(tool_name)
             for f in result.files_changed:
                 if f not in files_changed:
                     files_changed.append(f)
@@ -502,13 +529,21 @@ class TaskExecutor:
             p = Path(out["directory"])
             if p.is_dir():
                 self._fs_context.record(p, "dir", "listed")
-        elif tool_name in {"create_text_file", "read_file", "edit_text_file"} and isinstance(out.get("path"), str):
+        elif tool_name in {"create_text_file", "read_file", "edit_text_file", "overwrite_file", "append_file"} and isinstance(out.get("path"), str):
             p = Path(out["path"])
             if p.is_file():
-                op = "created" if tool_name == "create_text_file" else ("read" if tool_name == "read_file" else "edited")
+                op = (
+                    "created"
+                    if tool_name == "create_text_file"
+                    else ("read" if tool_name == "read_file" else "edited")
+                )
                 self._fs_context.record(p, "file", op)
                 if p.parent.is_dir():
                     self._fs_context.record(p.parent, "dir", op)
+        elif tool_name == "copy_file" and isinstance(out.get("destination_path"), str):
+            p = Path(out["destination_path"])
+            if p.is_file():
+                self._fs_context.record(p, "file", "copied")
         elif tool_name in {"move_path", "move_file", "move_directory", "rename_file", "rename_directory"}:
             raw_new = out.get("new_path") or out.get("destination")
             if isinstance(raw_new, str):
@@ -531,6 +566,7 @@ class TaskExecutor:
         actions_performed: list[str] = []
         files_changed: list[str] = []
         warnings: list[str] = []
+        succeeded_tools: list[str] = []
 
         def emit_update() -> None:
             if on_update is not None:
@@ -635,6 +671,7 @@ class TaskExecutor:
                         actions_performed=actions_performed,
                         files_changed=files_changed,
                         warnings=warnings,
+                        succeeded_tools=succeeded_tools,
                         cancel_evt=cancel_evt,
                         emit_update=emit_update,
                         on_approval_requested=on_approval_requested,
@@ -656,6 +693,26 @@ class TaskExecutor:
             # Path B: JSON-structured planning fallback (or direct text answer)
             parsed = _extract_json_object(ai_resp.content)
             if parsed is None:
+                if (
+                    op_spec.operation == FilesystemIntent.OVERWRITE_AND_COPY
+                    and "copy_file" not in succeeded_tools
+                ):
+                    prefix = (
+                        "Source file was updated, but copy_file failed: "
+                        if "overwrite_file" in succeeded_tools
+                        else "Sequential update-and-copy failed: "
+                    )
+                    err_summary = prefix + ("; ".join(warnings) if warnings else "copy step did not complete.")
+                    self._tasks.fail_task(
+                        task_id,
+                        error_text=err_summary,
+                        provider=last_provider,
+                        model=last_model,
+                        actions_performed=actions_performed,
+                    )
+                    emit_update()
+                    return ExecutionOutcome(task_id=task_id, status=TaskStatus.FAILED, error=err_summary)
+
                 if not actions_performed and warnings:
                     err_summary = "; ".join(warnings)
                     self._tasks.fail_task(
@@ -715,6 +772,26 @@ class TaskExecutor:
 
             if action == "final_answer":
                 answer = str(parsed.get("answer", "")).strip() or ai_resp.content
+                if (
+                    op_spec.operation == FilesystemIntent.OVERWRITE_AND_COPY
+                    and "copy_file" not in succeeded_tools
+                ):
+                    prefix = (
+                        "Source file was updated, but copy_file failed: "
+                        if "overwrite_file" in succeeded_tools
+                        else "Sequential update-and-copy failed: "
+                    )
+                    err_summary = prefix + ("; ".join(warnings) if warnings else "copy step did not complete.")
+                    self._tasks.fail_task(
+                        task_id,
+                        error_text=err_summary,
+                        provider=last_provider,
+                        model=last_model,
+                        actions_performed=actions_performed,
+                    )
+                    emit_update()
+                    return ExecutionOutcome(task_id=task_id, status=TaskStatus.FAILED, error=err_summary)
+
                 if not actions_performed and warnings:
                     err_summary = "; ".join(warnings)
                     self._tasks.fail_task(
@@ -779,6 +856,7 @@ class TaskExecutor:
                 actions_performed=actions_performed,
                 files_changed=files_changed,
                 warnings=warnings,
+                succeeded_tools=succeeded_tools,
                 cancel_evt=cancel_evt,
                 emit_update=emit_update,
                 on_approval_requested=on_approval_requested,

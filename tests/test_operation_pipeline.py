@@ -51,8 +51,8 @@ def test_rename_natural_language_variations_and_operation_spec() -> None:
         assert "edit_text_file" not in spec.allowed_tools
 
     edit_spec = build_operation_spec("Change the contents of test.txt to Hello ZETRO.")
-    assert edit_spec.operation == FilesystemIntent.EDIT_FILE_CONTENT
-    assert "edit_text_file" in edit_spec.allowed_tools
+    assert edit_spec.operation == FilesystemIntent.OVERWRITE_FILE
+    assert "overwrite_file" in edit_spec.allowed_tools
     assert "rename_file" not in edit_spec.allowed_tools
 
     move_spec = build_operation_spec("Move test.txt into Documents.")
@@ -121,7 +121,7 @@ def test_tests_a_b_c_and_tool_schema_filtering_for_gemini_and_ollama(tmp_path: P
                                 ),
                             ),
                         )
-                    if "EDIT_FILE_CONTENT" in sys_msg:
+                    if "OVERWRITE_FILE" in sys_msg:
                         return ProviderResponse(
                             content="",
                             model=self.model,
@@ -129,7 +129,7 @@ def test_tests_a_b_c_and_tool_schema_filtering_for_gemini_and_ollama(tmp_path: P
                             tool_calls=(
                                 ToolCall(
                                     id="1",
-                                    name="edit_text_file",
+                                    name="overwrite_file",
                                     arguments={"path": str(sub / "updated.txt"), "new_content": "Hello ZETRO"},
                                 ),
                             ),
@@ -227,7 +227,7 @@ def test_concurrent_tasks_do_not_leak_intent(tmp_path: Path) -> None:
                 content="",
                 model=self.model,
                 provider=self.name,
-                tool_calls=(ToolCall(id="1", name="edit_text_file", arguments={"path": str(f_edit), "new_content": "new"}),),
+                tool_calls=(ToolCall(id="1", name="overwrite_file", arguments={"path": str(f_edit), "new_content": "new"}),),
             )
 
     router = AIRouter(_make_settings(tmp_path, provider="gemini"), providers={"gemini": _ConcurrentAI()})

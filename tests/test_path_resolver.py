@@ -112,7 +112,7 @@ def test_edit_text_file_never_creates_missing_file_and_preserves_existing(tmp_pa
 
     missing_edit = registry.execute(
         "edit_text_file",
-        {"path": str(ws / "does_not_exist.txt"), "new_content": "oops"},
+        {"path": str(ws / "does_not_exist.txt"), "target_text": "x", "replacement_text": "oops"},
         pm,
         path_resolver=resolver,
     )
@@ -205,7 +205,7 @@ def test_unified_gemini_and_ollama_edit_with_imperfect_path_and_disambiguation(t
                         tool_calls=(
                             ToolCall(
                                 id="1",
-                                name="edit_text_file",
+                                name="overwrite_file",
                                 arguments={
                                     "path": str(downloads / "Zetro Ollama test.txt"),
                                     "new_content": updated_text,

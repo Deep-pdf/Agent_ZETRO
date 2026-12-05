@@ -53,9 +53,10 @@ def test_intent_classification_distinguishes_rename_edit_move_and_ambiguous() ->
     assert classify_filesystem_intent("Rename the folder OldDocs to NewDocs").intent == FilesystemIntent.RENAME_DIRECTORY
     assert classify_filesystem_intent("Move test.txt into Documents").intent == FilesystemIntent.MOVE_FILE
     assert classify_filesystem_intent("Move the folder Logs into Archive").intent == FilesystemIntent.MOVE_DIRECTORY
-    assert classify_filesystem_intent("Change the text inside test.txt").intent == FilesystemIntent.EDIT_FILE_CONTENT
-    assert classify_filesystem_intent("Replace the contents of test.txt").intent == FilesystemIntent.EDIT_FILE_CONTENT
-    assert classify_filesystem_intent("Rewrite test.txt with hello").intent == FilesystemIntent.EDIT_FILE_CONTENT
+    assert classify_filesystem_intent("Change the text inside test.txt").intent == FilesystemIntent.OVERWRITE_FILE
+    assert classify_filesystem_intent("Replace the contents of test.txt").intent == FilesystemIntent.OVERWRITE_FILE
+    assert classify_filesystem_intent("Rewrite test.txt with hello").intent == FilesystemIntent.OVERWRITE_FILE
+    assert classify_filesystem_intent("Replace the word old with new in test.txt").intent == FilesystemIntent.EDIT_TEXT_REPLACE
     assert classify_filesystem_intent("Create a file called notes.txt").intent == FilesystemIntent.CREATE_FILE
     assert classify_filesystem_intent("Delete test.txt").intent == FilesystemIntent.DELETE_FILE
     assert classify_filesystem_intent("Change the file test.txt").intent == FilesystemIntent.AMBIGUOUS
@@ -186,7 +187,7 @@ def test_move_file_preserves_sha256_and_edit_preserves_filename(tmp_path: Path) 
 
     r_edit = registry.execute(
         "edit_text_file",
-        {"path": str(moved), "new_content": "beta"},
+        {"path": str(moved), "target_text": "alpha", "replacement_text": "beta"},
         pm,
         path_resolver=resolver,
     )
