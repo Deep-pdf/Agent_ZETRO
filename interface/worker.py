@@ -36,6 +36,7 @@ class ChatWorker(QObject):
     cancelled = Signal(str)
     task_updated = Signal(str)
     approval_requested = Signal(str)
+    disambiguation_requested = Signal(str, str, list)
 
     def __init__(
         self,
@@ -70,6 +71,9 @@ class ChatWorker(QObject):
                 cancel_event=self._cancel_event,
                 on_update=self.task_updated.emit,
                 on_approval_requested=self.approval_requested.emit,
+                on_disambiguation_requested=lambda t, p, c: self.disambiguation_requested.emit(
+                    t, p, list(c)
+                ),
             )
             if outcome.status == TaskStatus.CANCELLED:
                 self.cancelled.emit(tid)

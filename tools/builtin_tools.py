@@ -172,26 +172,39 @@ def _tool_create_text_file(
 def _tool_edit_text_file(
     permission_manager: PermissionManager,
     path: str,
-    target_text: str,
-    replacement_text: str,
+    target_text: str = "",
+    replacement_text: str = "",
+    new_content: str = "",
 ) -> ToolResult:
     target = permission_manager.validate_path(path)
     if not target.is_file():
-        return ToolResult(success=False, error=f"File not found: {target}")
+        return ToolResult(success=False, error=f"File not found (will not create a new file): {target}")
     suffix = target.suffix.lower()
     if suffix and suffix not in SUPPORTED_TEXT_EXTENSIONS:
         return ToolResult(success=False, error=f"Unsupported file extension '{suffix}'.")
 
     original = target.read_text(encoding="utf-8")
-    if target_text not in original:
-        return ToolResult(success=False, error=f"Target text not found in '{target}'.")
-    updated = original.replace(target_text, replacement_text, 1)
+    if new_content:
+        updated = new_content
+    elif not target_text and replacement_text:
+        updated = replacement_text
+    elif target_text:
+        if target_text not in original:
+            return ToolResult(success=False, error=f"Target text not found in '{target}'.")
+        updated = original.replace(target_text, replacement_text, 1)
+    else:
+        return ToolResult(
+            success=False,
+            error="Provide either 'new_content' or ('target_text' and 'replacement_text').",
+        )
+
     target.write_text(updated, encoding="utf-8")
-    if target.read_text(encoding="utf-8") != updated:
+    verified = target.read_text(encoding="utf-8")
+    if verified != updated:
         return ToolResult(success=False, error=f"Edit verification failed for '{target}'.")
     return ToolResult(
         success=True,
-        output={"path": str(target), "edited": True},
+        output={"path": str(target), "edited": True, "verified_content": verified},
         files_changed=(str(target),),
     )
 
@@ -344,11 +357,15 @@ def create_default_registry() -> ToolRegistry:
     registry.register(
         ToolSpec(
             name="edit_text_file",
-            description="Edit an existing supported text file by replacing target_text with replacement_text.",
+            description=(
+                "Edit an existing supported text file. Provide 'new_content' to replace the whole file, "
+                "or 'target_text' + 'replacement_text' for a targeted replacement."
+            ),
             parameters=(
                 ToolParameter("path", str, required=True, description="Target file path"),
-                ToolParameter("target_text", str, required=True, description="Exact existing text to replace"),
-                ToolParameter("replacement_text", str, required=True, description="Replacement text"),
+                ToolParameter("target_text", str, required=False, description="Exact existing text to replace", default=""),
+                ToolParameter("replacement_text", str, required=False, description="Replacement text", default=""),
+                ToolParameter("new_content", str, required=False, description="Full new content for the file", default=""),
             ),
             operation_type=FileOperation.MODIFY,
             path_arg_name="path",

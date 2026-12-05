@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QListWidget,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -86,3 +87,65 @@ class AuthorizationDialog(QDialog):
         btn_row.addWidget(self.deny_button)
         btn_row.addWidget(self.approve_button)
         root.addLayout(btn_row)
+
+
+class PathSelectionDialog(QDialog):
+    """Modal disambiguation dialog when SmartPathResolver finds multiple candidates."""
+
+    def __init__(
+        self,
+        task_id: str,
+        requested_path: str,
+        candidates: list[str] | tuple[str, ...],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"PATH DISAMBIGUATION // {task_id}")
+        self.setMinimumWidth(560)
+        self.setModal(True)
+        self._candidates = list(candidates)
+        self._build_ui(task_id, requested_path)
+
+    def _build_ui(self, task_id: str, requested_path: str) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(10)
+
+        header = QLabel(f"AMBIGUOUS TARGET // TASK {task_id}")
+        header.setObjectName("SectionBracket")
+        root.addWidget(header)
+
+        info = QLabel(
+            f"Multiple matching filesystem paths were found for:\n{requested_path}\n\n"
+            "Select the exact target path to proceed, or Cancel to abort safely."
+        )
+        info.setWordWrap(True)
+        root.addWidget(info)
+
+        self.candidates_list = QListWidget()
+        for cand in self._candidates:
+            self.candidates_list.addItem(cand)
+        if self._candidates:
+            self.candidates_list.setCurrentRow(0)
+        self.candidates_list.itemDoubleClicked.connect(lambda _item: self.accept())
+        root.addWidget(self.candidates_list)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        self.cancel_button = QPushButton("[ CANCEL ]")
+        self.cancel_button.setObjectName("DangerButton")
+        self.cancel_button.clicked.connect(self.reject)
+
+        self.select_button = QPushButton("[ SELECT TARGET ]")
+        self.select_button.clicked.connect(self.accept)
+
+        btn_row.addWidget(self.cancel_button)
+        btn_row.addWidget(self.select_button)
+        root.addLayout(btn_row)
+
+    @property
+    def selected_path(self) -> str | None:
+        if self.result() != QDialog.DialogCode.Accepted:
+            return None
+        item = self.candidates_list.currentItem()
+        return item.text() if item is not None else None

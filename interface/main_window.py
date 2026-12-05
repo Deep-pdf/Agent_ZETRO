@@ -38,7 +38,7 @@ from core.discovery import (
     ProviderStatus,
 )
 from core.router import AIRouter
-from interface.approval_dialog import AuthorizationDialog
+from interface.approval_dialog import AuthorizationDialog, PathSelectionDialog
 from interface.crt_effects import CRTOverlay
 from interface.screens import (
     MemoryScreen,
@@ -736,6 +736,10 @@ class ZetroMainWindow(QMainWindow):
             self._on_worker_approval_requested,
             Qt.ConnectionType.QueuedConnection,
         )
+        worker.disambiguation_requested.connect(
+            self._on_worker_disambiguation_requested,
+            Qt.ConnectionType.QueuedConnection,
+        )
         worker.finished.connect(self._on_worker_finished, Qt.ConnectionType.QueuedConnection)
         worker.error.connect(self._on_worker_error, Qt.ConnectionType.QueuedConnection)
         worker.cancelled.connect(self._on_worker_cancelled, Qt.ConnectionType.QueuedConnection)
@@ -891,6 +895,23 @@ class ZetroMainWindow(QMainWindow):
         approved = dialog.exec() == QDialog.DialogCode.Accepted
         self._on_task_approval_decided(approval.id, approved)
         self.settings_screen.refresh_permissions_ui()
+
+    @Slot(str, str, list)
+    def _on_worker_disambiguation_requested(
+        self,
+        task_id: str,
+        requested_path: str,
+        candidates: list,
+    ) -> None:
+        dialog = PathSelectionDialog(
+            task_id=task_id,
+            requested_path=requested_path,
+            candidates=[str(c) for c in candidates],
+            parent=self,
+        )
+        chosen = dialog.selected_path if dialog.exec() == QDialog.DialogCode.Accepted else None
+        if self._task_executor is not None:
+            self._task_executor.disambiguation_coordinator.resolve(task_id, chosen)
 
     def _on_task_approval_decided(self, approval_id: int, approved: bool) -> None:
         if self._task_manager is None:

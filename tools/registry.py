@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from security.path_resolver import FilesystemContext, SmartPathResolver
 from security.permissions import (
     FileOperation,
     PermissionErrorDetail,
@@ -45,6 +46,9 @@ class PermissionCheckResult:
     target_path: str = ""
     exists: bool = False
     error: str | None = None
+    ambiguous: bool = False
+    candidates: tuple[str, ...] = ()
+    resolved_args: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -164,8 +168,11 @@ class ToolRegistry:
         name: str,
         raw_args: dict[str, Any],
         permission_manager: PermissionManager,
+        path_resolver: SmartPathResolver | None = None,
+        fs_context: FilesystemContext | None = None,
+        hint_text: str = "",
     ) -> PermissionCheckResult:
-        """Validate arguments, canonical path, and permission mode centrally."""
+        """Validate arguments, smart-resolve canonical paths, and check permission mode centrally."""
         spec = self.get(name)
         if spec is None:
             return PermissionCheckResult(
@@ -179,6 +186,7 @@ class ToolRegistry:
         except ValueError as exc:
             return PermissionCheckResult(valid=False, needs_approval=False, error=str(exc))
 
+        resolved_args = dict(args)
         resolved_path: Path | None = None
         if spec.operation_type != FileOperation.NONE and spec.path_arg_name:
             raw_path = args.get(spec.path_arg_name)
@@ -193,27 +201,87 @@ class ToolRegistry:
                             error="Global drive search requires FULL CONTROL mode.",
                         )
                 else:
+                    expected_kind = (
+                        "dir"
+                        if spec.name in {"list_directory", "search_files"}
+                        else ("file" if spec.name in {"read_file", "edit_text_file", "delete_file"} else "any")
+                    )
+                    ctx_hit = (
+                        fs_context.resolve_reference(raw_path, expected_kind, permission_manager)
+                        if fs_context is not None
+                        else None
+                    )
+                    if ctx_hit is not None:
+                        resolved_path = ctx_hit
+                        resolved_args[spec.path_arg_name] = str(resolved_path)
+                    elif path_resolver is not None:
+                        if spec.name in {"create_directory", "create_text_file"}:
+                            res = path_resolver.resolve_parent_for_creation(raw_path)
+                        else:
+                            res = path_resolver.resolve_existing(
+                                raw_path,
+                                expected_kind=expected_kind,
+                                hint_text=hint_text,
+                            )
+                        if res.status == "ambiguous":
+                            return PermissionCheckResult(
+                                valid=False,
+                                needs_approval=False,
+                                operation=spec.operation_type,
+                                target_path=raw_path,
+                                error=res.reason,
+                                ambiguous=True,
+                                candidates=tuple(str(c.path) for c in res.candidates),
+                                resolved_args=resolved_args,
+                            )
+                        if res.status in {"blocked", "not_found"} or res.resolved_path is None:
+                            return PermissionCheckResult(
+                                valid=False,
+                                needs_approval=False,
+                                operation=spec.operation_type,
+                                target_path=raw_path,
+                                error=res.reason or f"Path not found: '{raw_path}'.",
+                            )
+                        resolved_path = res.resolved_path
+                        resolved_args[spec.path_arg_name] = str(resolved_path)
+                    else:
+                        try:
+                            resolved_path = permission_manager.validate_path(raw_path)
+                        except PermissionErrorDetail as exc:
+                            return PermissionCheckResult(
+                                valid=False,
+                                needs_approval=False,
+                                operation=spec.operation_type,
+                                target_path=raw_path,
+                                error=str(exc),
+                            )
+
+            if spec.name == "move_path" and isinstance(args.get("destination"), str):
+                dst_raw = args["destination"]
+                if path_resolver is not None:
+                    dst_res = path_resolver.resolve_parent_for_creation(dst_raw)
+                    if dst_res.status in {"blocked", "not_found", "ambiguous"} or dst_res.resolved_path is None:
+                        return PermissionCheckResult(
+                            valid=False,
+                            needs_approval=False,
+                            operation=spec.operation_type,
+                            target_path=dst_raw,
+                            error=dst_res.reason,
+                            ambiguous=(dst_res.status == "ambiguous"),
+                            candidates=tuple(str(c.path) for c in dst_res.candidates),
+                        )
+                    resolved_args["destination"] = str(dst_res.resolved_path)
+                else:
                     try:
-                        resolved_path = permission_manager.validate_path(raw_path)
+                        permission_manager.validate_path(dst_raw)
                     except PermissionErrorDetail as exc:
                         return PermissionCheckResult(
                             valid=False,
                             needs_approval=False,
                             operation=spec.operation_type,
-                            target_path=raw_path,
+                            target_path=dst_raw,
                             error=str(exc),
                         )
-            if spec.name == "move_path" and isinstance(args.get("destination"), str):
-                try:
-                    permission_manager.validate_path(args["destination"])
-                except PermissionErrorDetail as exc:
-                    return PermissionCheckResult(
-                        valid=False,
-                        needs_approval=False,
-                        operation=spec.operation_type,
-                        target_path=args["destination"],
-                        error=str(exc),
-                    )
 
         exists = resolved_path.exists() if resolved_path is not None else False
         overwrite = bool(args.get("overwrite", False))
@@ -233,6 +301,7 @@ class ToolRegistry:
             operation=spec.operation_type,
             target_path=str(resolved_path) if resolved_path is not None else "",
             exists=exists,
+            resolved_args=resolved_args,
         )
 
     def execute(
@@ -241,6 +310,9 @@ class ToolRegistry:
         raw_args: dict[str, Any],
         permission_manager: PermissionManager,
         approved: bool = False,
+        path_resolver: SmartPathResolver | None = None,
+        fs_context: FilesystemContext | None = None,
+        hint_text: str = "",
     ) -> ToolResult:
         """Validate arguments, enforce permissions, invoke handler, and audit-log."""
         spec = self.get(name)
@@ -249,7 +321,14 @@ class ToolRegistry:
             permission_manager.log_invocation(name, False, err)
             return ToolResult(success=False, error=err)
 
-        check = self.check_permission(name, raw_args, permission_manager)
+        check = self.check_permission(
+            name,
+            raw_args,
+            permission_manager,
+            path_resolver=path_resolver,
+            fs_context=fs_context,
+            hint_text=hint_text,
+        )
         if not check.valid:
             permission_manager.log_invocation(
                 name,
@@ -270,7 +349,7 @@ class ToolRegistry:
             return ToolResult(success=False, error=err)
 
         try:
-            args = self.validate_args(spec, raw_args)
+            args = check.resolved_args if check.resolved_args is not None else self.validate_args(spec, raw_args)
             result = spec.handler(permission_manager=permission_manager, **args)
             permission_manager.log_invocation(
                 name,

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import json
 import logging
+from pathlib import Path
 import re
 import threading
 from typing import Any, Callable, Sequence
@@ -12,6 +13,7 @@ from typing import Any, Callable, Sequence
 from core.router import AIRouter
 from memory.manager import MemoryManager
 from providers.base_provider import ChatMessage, ProviderError, ProviderResponse, ToolCall
+from security.path_resolver import FilesystemContext, SmartPathResolver
 from security.permissions import (
     PermissionErrorDetail,
     PermissionManager,
@@ -62,6 +64,36 @@ class ApprovalCoordinator:
             return result_box[0] if result_box else None
 
 
+class DisambiguationCoordinator:
+    """Thread-safe bridge allowing GUI PathSelectionDialog to unblock TaskExecutor."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._waiters: dict[str, tuple[threading.Event, list[str | None]]] = {}
+
+    def register(self, task_id: str) -> threading.Event:
+        with self._lock:
+            evt = threading.Event()
+            self._waiters[task_id] = (evt, [])
+            return evt
+
+    def resolve(self, task_id: str, selected_path: str | None) -> None:
+        with self._lock:
+            entry = self._waiters.get(task_id)
+            if entry is not None:
+                evt, result_box = entry
+                result_box.append(selected_path)
+                evt.set()
+
+    def consume_selection(self, task_id: str) -> str | None:
+        with self._lock:
+            entry = self._waiters.pop(task_id, None)
+            if entry is None:
+                return None
+            _, result_box = entry
+            return result_box[0] if result_box else None
+
+
 def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
     """Extract a JSON object from raw model output (handling thinking tags and markdown fences)."""
     cleaned = raw_text.strip()
@@ -102,6 +134,9 @@ class TaskExecutor:
         permission_manager: PermissionManager,
         memory_manager: MemoryManager | None = None,
         approval_coordinator: ApprovalCoordinator | None = None,
+        disambiguation_coordinator: DisambiguationCoordinator | None = None,
+        path_resolver: SmartPathResolver | None = None,
+        fs_context: FilesystemContext | None = None,
         max_steps: int = 5,
     ) -> None:
         self._router = router
@@ -110,12 +145,27 @@ class TaskExecutor:
         self._permissions = permission_manager
         self._memory = memory_manager
         self._approvals = approval_coordinator or ApprovalCoordinator()
+        self._disambiguation = disambiguation_coordinator or DisambiguationCoordinator()
+        self._path_resolver = path_resolver or SmartPathResolver(permission_manager)
+        self._fs_context = fs_context or FilesystemContext()
         self._max_steps = max(1, min(max_steps, 10))
         self._logger = logging.getLogger("zetro.tasks.executor")
 
     @property
     def approval_coordinator(self) -> ApprovalCoordinator:
         return self._approvals
+
+    @property
+    def disambiguation_coordinator(self) -> DisambiguationCoordinator:
+        return self._disambiguation
+
+    @property
+    def path_resolver(self) -> SmartPathResolver:
+        return self._path_resolver
+
+    @property
+    def fs_context(self) -> FilesystemContext:
+        return self._fs_context
 
     def update_router(self, router: AIRouter) -> None:
         """Update the AIRouter used for planning calls."""
@@ -145,10 +195,14 @@ class TaskExecutor:
         if callable(caps_fn) and "thinking" in caps_fn():
             no_think_hint = "/no_think\n"
 
+        ctx_summary = self._fs_context.describe_for_prompt()
+        ctx_block = f"Recent verified paths:\n{ctx_summary}\n" if ctx_summary else ""
+
         return (
             f"{no_think_hint}"
             "You are ZETRO, a careful Windows 10 desktop AI agent.\n"
             f"{scope_block}"
+            f"{ctx_block}"
             f"User Downloads directory: {downloads_dir}\n"
             "You have access ONLY to these safe registered tools:\n"
             f"{tools_desc}\n\n"
@@ -225,6 +279,7 @@ class TaskExecutor:
         *,
         task_id: str,
         step: int,
+        request_text: str,
         tool_name: str,
         raw_args: dict[str, Any],
         last_provider: str,
@@ -235,9 +290,71 @@ class TaskExecutor:
         cancel_evt: threading.Event,
         emit_update: Callable[[], None],
         on_approval_requested: Callable[[str], None] | None,
+        on_disambiguation_requested: Callable[[str, str, tuple[str, ...]], None] | None,
     ) -> str | ExecutionOutcome:
-        """Central permission check, optional approval wait, policy revalidation, and tool execution."""
-        perm_check = self._tools.check_permission(tool_name, raw_args, self._permissions)
+        """Central smart path resolution, permission check, approval wait, and tool execution."""
+        effective_args = dict(raw_args)
+        perm_check = self._tools.check_permission(
+            tool_name,
+            effective_args,
+            self._permissions,
+            path_resolver=self._path_resolver,
+            fs_context=self._fs_context,
+            hint_text=request_text,
+        )
+
+        if not perm_check.valid and perm_check.ambiguous and perm_check.candidates:
+            if on_disambiguation_requested is not None:
+                wait_evt = self._disambiguation.register(task_id)
+                self._tasks.add_step_event(
+                    task_id,
+                    f"Ambiguous path '{perm_check.target_path}'; awaiting user selection.",
+                )
+                emit_update()
+                on_disambiguation_requested(task_id, perm_check.target_path, perm_check.candidates)
+                while not wait_evt.is_set():
+                    if cancel_evt.is_set():
+                        self._disambiguation.resolve(task_id, None)
+                        self._tasks.cancel_task(task_id, actions_performed=actions_performed)
+                        emit_update()
+                        return ExecutionOutcome(task_id=task_id, status=TaskStatus.CANCELLED)
+                    wait_evt.wait(0.15)
+                chosen = self._disambiguation.consume_selection(task_id)
+                if not chosen:
+                    err_msg = f"Ambiguous target selection cancelled for '{perm_check.target_path}'."
+                    warnings.append(err_msg)
+                    self._tasks.add_step_event(task_id, err_msg)
+                    emit_update()
+                    return json.dumps({"success": False, "error": err_msg})
+                spec = self._tools.get(tool_name)
+                if spec is not None and spec.path_arg_name:
+                    effective_args[spec.path_arg_name] = chosen
+                perm_check = self._tools.check_permission(
+                    tool_name,
+                    effective_args,
+                    self._permissions,
+                    path_resolver=self._path_resolver,
+                    fs_context=self._fs_context,
+                    hint_text=request_text,
+                )
+            else:
+                err_msg = (
+                    f"{perm_check.error} Candidates: {', '.join(perm_check.candidates)}"
+                )
+                warnings.append(err_msg)
+                self._tasks.add_step_event(task_id, err_msg)
+                emit_update()
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error": err_msg,
+                        "candidates": list(perm_check.candidates),
+                    }
+                )
+
+        if perm_check.resolved_args is not None:
+            effective_args = perm_check.resolved_args
+
         approved_for_step = False
         if perm_check.valid and perm_check.needs_approval:
             policy_ver_at_request = self._permissions.policy_version
@@ -290,15 +407,19 @@ class TaskExecutor:
 
         result: ToolResult = self._tools.execute(
             tool_name,
-            raw_args,
+            effective_args,
             self._permissions,
             approved=approved_for_step,
+            path_resolver=self._path_resolver,
+            fs_context=self._fs_context,
+            hint_text=request_text,
         )
         if result.success:
-            actions_performed.append(f"Executed {tool_name}({json.dumps(raw_args)})")
+            actions_performed.append(f"Executed {tool_name}({json.dumps(effective_args)})")
             for f in result.files_changed:
                 if f not in files_changed:
                     files_changed.append(f)
+            self._record_context_from_result(tool_name, effective_args, result)
             self._tasks.add_step_event(task_id, f"Tool '{tool_name}' succeeded")
             observation = json.dumps({"success": True, "output": result.output})
         else:
@@ -310,6 +431,34 @@ class TaskExecutor:
         emit_update()
         return observation
 
+    def _record_context_from_result(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        result: ToolResult,
+    ) -> None:
+        """Record verified files/directories into FilesystemContext for follow-up references."""
+        out = result.output if isinstance(result.output, dict) else {}
+        if tool_name == "create_directory" and isinstance(out.get("path"), str):
+            p = Path(out["path"])
+            if p.is_dir():
+                self._fs_context.record(p, "dir", "created")
+        elif tool_name == "list_directory" and isinstance(out.get("directory"), str):
+            p = Path(out["directory"])
+            if p.is_dir():
+                self._fs_context.record(p, "dir", "listed")
+        elif tool_name in {"create_text_file", "read_file", "edit_text_file"} and isinstance(out.get("path"), str):
+            p = Path(out["path"])
+            if p.is_file():
+                op = "created" if tool_name == "create_text_file" else ("read" if tool_name == "read_file" else "edited")
+                self._fs_context.record(p, "file", op)
+                if p.parent.is_dir():
+                    self._fs_context.record(p.parent, "dir", op)
+        elif tool_name == "move_path" and isinstance(out.get("destination"), str):
+            p = Path(out["destination"])
+            if p.exists():
+                self._fs_context.record(p, "dir" if p.is_dir() else "file", "moved")
+
     def execute(
         self,
         task_id: str,
@@ -317,6 +466,7 @@ class TaskExecutor:
         cancel_event: threading.Event | None = None,
         on_update: Callable[[str], None] | None = None,
         on_approval_requested: Callable[[str], None] | None = None,
+        on_disambiguation_requested: Callable[[str, str, tuple[str, ...]], None] | None = None,
     ) -> ExecutionOutcome:
         """Run multi-step planning and tool execution for `task_id`."""
         cancel_evt = cancel_event or threading.Event()
@@ -393,6 +543,7 @@ class TaskExecutor:
                     outcome_or_obs = self._run_validated_tool(
                         task_id=task_id,
                         step=step,
+                        request_text=request_text,
                         tool_name=tc.name,
                         raw_args=tc.arguments,
                         last_provider=last_provider,
@@ -403,6 +554,7 @@ class TaskExecutor:
                         cancel_evt=cancel_evt,
                         emit_update=emit_update,
                         on_approval_requested=on_approval_requested,
+                        on_disambiguation_requested=on_disambiguation_requested,
                     )
                     if isinstance(outcome_or_obs, ExecutionOutcome):
                         return outcome_or_obs
@@ -534,6 +686,7 @@ class TaskExecutor:
             outcome_or_obs = self._run_validated_tool(
                 task_id=task_id,
                 step=step,
+                request_text=request_text,
                 tool_name=tool_name,
                 raw_args=raw_args,
                 last_provider=last_provider,
@@ -544,6 +697,7 @@ class TaskExecutor:
                 cancel_evt=cancel_evt,
                 emit_update=emit_update,
                 on_approval_requested=on_approval_requested,
+                on_disambiguation_requested=on_disambiguation_requested,
             )
             if isinstance(outcome_or_obs, ExecutionOutcome):
                 return outcome_or_obs
