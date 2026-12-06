@@ -48,6 +48,7 @@ def _print_help() -> None:
         "  /provider auto     Enable automatic task-based routing (Ollama / Gemini)\n"
         "  /provider gemini   Switch to Google Gemini cloud model\n"
         "  /provider openai   Switch to OpenAI cloud model\n"
+        "  /provider groq     Switch to Groq cloud model\n"
         "  /provider ollama   Switch to Ollama local model\n"
         "  /memory            Show saved user memories\n"
         "  /remember <text>   Save a fact or preference to memory\n"
@@ -261,7 +262,7 @@ def main(argv: list[str] | None = None) -> int:
     logger = setup_logging(log_level=settings.log_level, log_dir=settings.log_dir)
 
     if args.health_check:
-        report = run_health_check(settings)
+        report = run_health_check(settings, verify_connectivity=True)
         print(report.format_report())
         return 0 if report.is_healthy else 1
 
@@ -273,7 +274,7 @@ def main(argv: list[str] | None = None) -> int:
             config_manager=cm,
         )
 
-    report = run_health_check(settings)
+    report = run_health_check(settings, verify_connectivity=True)
     if not report.is_healthy:
         print(report.format_report())
         logger.error("Health check failed. Resolve the errors above before starting chat.")

@@ -439,6 +439,14 @@ def verify_groq(
                 and "whisper" not in str(getattr(m, "id", "")).lower()
             )
         )
+        if discovered and cleaned_model not in discovered:
+            return ProviderStatus(
+                provider="groq",
+                status=ConnectionStatus.MODEL_UNAVAILABLE,
+                model=cleaned_model,
+                detail=f"Groq model '{cleaned_model}' is unavailable in your account.",
+                available_models=discovered,
+            )
         if probe_generation:
             active_client.chat.completions.create(
                 model=cleaned_model,

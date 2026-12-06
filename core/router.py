@@ -166,7 +166,7 @@ class AIRouter:
             return self._providers[key]
         if self._active_mode != "auto":
             return self._providers[self._active_mode]
-        for candidate in ("ollama", "gemini", "openai"):
+        for candidate in ("ollama", "groq", "gemini", "openai"):
             if candidate in self._providers and self._is_provider_ready(candidate):
                 return self._providers[candidate]
         first_key = next(iter(self._providers))
@@ -195,7 +195,7 @@ class AIRouter:
         if not is_online:
             preferred = "ollama"
             reason = "Offline mode detected -> Ollama"
-            candidates = [k for k in ("ollama", "gemini", "openai") if k in self._providers]
+            candidates = [k for k in ("ollama", "groq", "gemini", "openai") if k in self._providers]
         else:
             candidates = [preferred]
             for alt in ("ollama", "groq", "gemini", "openai"):
