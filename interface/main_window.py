@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from config.config_manager import ConfigManager
 from config.preferences import (
     save_permission_preferences,
     save_user_preferences,
@@ -100,6 +101,7 @@ class ZetroMainWindow(QMainWindow):
         task_manager: TaskManager | None = None,
         task_executor: TaskExecutor | None = None,
         permission_manager: PermissionManager | None = None,
+        config_manager: ConfigManager | None = None,
         stt: LocalSTT | None = None,
         tts: LocalTTS | None = None,
         recorder: AudioRecorder | None = None,
@@ -113,6 +115,7 @@ class ZetroMainWindow(QMainWindow):
         self._theme = theme if theme is not None else ThemeConfig()
         self._voice = voice_settings if voice_settings is not None else VoiceSettings()
         self._task_manager = task_manager
+        self._config_manager = config_manager
         self._permission_manager = (
             permission_manager
             if permission_manager is not None
@@ -291,6 +294,7 @@ class ZetroMainWindow(QMainWindow):
             self._theme,
             self._voice,
             permission_manager=self._permission_manager,
+            config_manager=self._config_manager,
         )
 
         self.terminal_screen.send_requested.connect(
@@ -317,6 +321,7 @@ class ZetroMainWindow(QMainWindow):
         self.settings_screen.permissions_changed.connect(self._on_permissions_changed)
         self.settings_screen.credential_updated.connect(self._on_credential_updated)
         self.settings_screen.connection_test_requested.connect(self._on_connection_test_requested)
+        self.settings_screen.config_reloaded.connect(self._on_config_reloaded)
         self._conn_threads: list[tuple[QThread, ProviderConnectionWorker]] = []
 
         self.stack.addWidget(self.status_screen)    # 0
@@ -619,8 +624,12 @@ class ZetroMainWindow(QMainWindow):
             return
         try:
             self._brain.switch_provider(mode)
-            self._settings = replace(self._settings, provider=mode)
-            save_user_preferences(self._settings)
+            if self._config_manager is not None:
+                self._config_manager.set_provider(mode)
+                self._settings = self._config_manager.to_settings()
+            else:
+                self._settings = replace(self._settings, provider=mode)
+                save_user_preferences(self._settings)
             self.settings_screen.sync_from_settings(self._settings)
             self._populate_provider_and_model_controls()
             self._sync_status_displays()
@@ -640,19 +649,23 @@ class ZetroMainWindow(QMainWindow):
         if mode == "auto":
             return
         cleaned = model_name.strip()
-        if mode == "ollama":
-            self._settings = replace(self._settings, ollama_model=cleaned)
-        elif mode == "gemini":
-            self._settings = replace(self._settings, gemini_model=cleaned)
-        elif mode == "openai":
-            self._settings = replace(self._settings, openai_model=cleaned)
-        elif mode == "groq":
-            self._settings = replace(self._settings, groq_model=cleaned)
+        if self._config_manager is not None:
+            self._config_manager.set_model(mode, cleaned)
+            self._settings = self._config_manager.to_settings()
+        else:
+            if mode == "ollama":
+                self._settings = replace(self._settings, ollama_model=cleaned)
+            elif mode == "gemini":
+                self._settings = replace(self._settings, gemini_model=cleaned)
+            elif mode == "openai":
+                self._settings = replace(self._settings, openai_model=cleaned)
+            elif mode == "groq":
+                self._settings = replace(self._settings, groq_model=cleaned)
+            save_user_preferences(self._settings)
 
         self._brain.update_router(AIRouter(self._settings))
         if self._task_executor is not None:
             self._task_executor.update_router(self._brain.router)
-        save_user_preferences(self._settings)
         self.settings_screen.sync_from_settings(self._settings)
         self._sync_status_displays()
         self.modules_screen.refresh_capabilities(
@@ -694,7 +707,17 @@ class ZetroMainWindow(QMainWindow):
             self._brain.update_router(new_router)
             if self._task_executor is not None:
                 self._task_executor.update_router(new_router)
-            save_user_preferences(self._settings)
+            if self._config_manager is not None:
+                self._config_manager.save_from_settings(
+                    self._settings,
+                    theme=new_theme,
+                    voice=new_voice,
+                    permission_mode=self._permission_manager.mode,
+                    allowed_dirs=self._permission_manager.allowed_dirs,
+                )
+            else:
+                save_user_preferences(self._settings)
+            self.settings_screen.sync_from_settings(self._settings)
             self._populate_provider_and_model_controls()
             self._sync_status_displays()
             self.modules_screen.refresh_capabilities(
@@ -720,6 +743,9 @@ class ZetroMainWindow(QMainWindow):
 
     def _on_send_message(self, text: str, source: str = "text") -> None:
         if self._thread is not None:
+            return
+
+        if self._handle_terminal_command(text):
             return
 
         task_id: str | None = None
@@ -977,9 +1003,124 @@ class ZetroMainWindow(QMainWindow):
     @Slot(str, object)
     def _on_connection_test_result(self, provider_id: str, status: ProviderStatus) -> None:
         self.settings_screen.set_provider_card_status(provider_id, status)
+        if self._config_manager is not None:
+            self._config_manager.set_provider_status(provider_id, status.status)
         self.footer_center.setText(
             f"STATUS: {provider_id.upper()} CONNECTION = {status.status}"
         )
+
+    def _on_config_reloaded(self) -> None:
+        """Apply reloaded ConfigManager state across all runtime components."""
+        if self._config_manager is None:
+            return
+        self._settings = self._config_manager.to_settings()
+        self._apply_theme(self._config_manager.to_theme_config())
+        self._voice = self._config_manager.to_voice_settings()
+        new_router = AIRouter(self._settings)
+        self._brain.update_router(new_router)
+        if self._task_executor is not None:
+            self._task_executor.update_router(new_router)
+        self.settings_screen.sync_from_settings(self._settings)
+        self._populate_provider_and_model_controls()
+        self._sync_status_displays()
+        self.modules_screen.refresh_capabilities(
+            router=self._brain.router,
+            permission_manager=self._permission_manager,
+        )
+        self.terminal_screen.append_system_message(
+            f"CONFIG RELOADED: PROVIDER={self._brain.active_provider_name.upper()} MODEL={self._brain.active_model_name or 'UNSET'}",
+            is_error=False,
+        )
+
+    def _handle_terminal_command(self, raw_text: str) -> bool:
+        """Handle `/settings`, `/provider`, and `/model` terminal commands synchronously."""
+        cmd = raw_text.strip()
+        if not cmd.startswith("/"):
+            return False
+
+        parts = cmd.split()
+        head = parts[0].lower()
+
+        if head == "/settings":
+            sub = parts[1].lower() if len(parts) > 1 else "show"
+            if sub == "show":
+                cfg_path = str(self._config_manager.config_path) if self._config_manager else "in-memory"
+                last_saved = self._config_manager.last_saved_at if self._config_manager else "-"
+                self.terminal_screen.append_system_message(
+                    f"SETTINGS // PROVIDER={self._brain.active_provider_name.upper()} | "
+                    f"MODEL={self._brain.active_model_name or 'UNSET'} | "
+                    f"PERM={self._permission_manager.mode} | FREE_MODE={self._settings.free_mode_only} | "
+                    f"FILE={cfg_path} | SAVED={last_saved}",
+                    is_error=False,
+                )
+                return True
+            if sub == "reload":
+                if self._config_manager is not None:
+                    self._config_manager.reload()
+                    self._on_config_reloaded()
+                else:
+                    self.terminal_screen.append_system_message("No ConfigManager attached.", is_error=True)
+                return True
+            if sub == "validate":
+                errs = self._config_manager.validate() if self._config_manager else self._settings.validate()
+                msg = "SETTINGS VALIDATION: OK" if not errs else "SETTINGS INVALID: " + "; ".join(errs)
+                self.terminal_screen.append_system_message(msg, is_error=bool(errs))
+                return True
+
+        if head == "/provider":
+            sub = parts[1].lower() if len(parts) > 1 else "status"
+            if sub == "list":
+                self.terminal_screen.append_system_message(
+                    "PROVIDERS: auto, gemini, openai, groq, ollama",
+                    is_error=False,
+                )
+                return True
+            if sub == "status":
+                self.terminal_screen.append_system_message(
+                    f"ACTIVE PROVIDER={self._brain.active_provider_name.upper()} | "
+                    f"MODEL={self._brain.active_model_name or 'UNSET'}",
+                    is_error=False,
+                )
+                return True
+            if sub == "set" and len(parts) >= 3:
+                target = parts[2].strip().lower()
+                try:
+                    self._on_provider_combo_changed(target)
+                    self.terminal_screen.append_system_message(
+                        f"PROVIDER SET TO {self._brain.active_provider_name.upper()} "
+                        f"(MODEL={self._brain.active_model_name or 'UNSET'})",
+                        is_error=False,
+                    )
+                except Exception as exc:
+                    self.terminal_screen.append_system_message(str(exc), is_error=True)
+                return True
+
+        if head == "/model":
+            sub = parts[1].lower() if len(parts) > 1 else "show"
+            if sub == "show":
+                self.terminal_screen.append_system_message(
+                    f"ACTIVE MODEL={self._brain.active_model_name or 'UNSET'} "
+                    f"(PROVIDER={self._brain.active_provider_name.upper()})",
+                    is_error=False,
+                )
+                return True
+            if sub == "set" and len(parts) >= 3:
+                model_id = " ".join(parts[2:]).strip()
+                if self._brain.active_provider_name == "auto":
+                    self.terminal_screen.append_system_message(
+                        "Cannot set a single model while provider is AUTO. Use '/provider set <name>' first.",
+                        is_error=True,
+                    )
+                    return True
+                self._on_model_combo_changed(model_id)
+                self._populate_provider_and_model_controls()
+                self.terminal_screen.append_system_message(
+                    f"MODEL SET TO '{model_id}' FOR {self._brain.active_provider_name.upper()}",
+                    is_error=False,
+                )
+                return True
+
+        return False
 
     @Slot(str)
     def _on_worker_approval_requested(self, task_id: str) -> None:
@@ -1375,6 +1516,11 @@ class ZetroMainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Ensure background worker threads, audio streams, and timers stop cleanly."""
+        if self._config_manager is not None:
+            try:
+                self._config_manager.save_ui_geometry(self.width(), self.height())
+            except Exception:
+                pass
         self._clock_timer.stop()
         self._poll_timer.stop()
         self._continuous_timer.stop()

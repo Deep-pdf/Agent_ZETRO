@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from config.config_manager import ConfigManager
 from config.settings import Settings
 from core.brain import ZetroBrain
 from core.capabilities import inspect_provider_capabilities
@@ -954,6 +955,7 @@ class SettingsScreen(QWidget):
     permissions_changed = Signal()
     credential_updated = Signal(str)
     connection_test_requested = Signal(str, str)
+    config_reloaded = Signal()
 
     def __init__(
         self,
@@ -962,6 +964,7 @@ class SettingsScreen(QWidget):
         voice_settings: VoiceSettings | None = None,
         permission_manager: PermissionManager | None = None,
         credential_manager: CredentialManager | None = None,
+        config_manager: ConfigManager | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -970,6 +973,7 @@ class SettingsScreen(QWidget):
         self._voice = voice_settings if voice_settings is not None else VoiceSettings()
         self._permissions = permission_manager
         self._credentials = credential_manager if credential_manager is not None else CredentialManager()
+        self._config_manager = config_manager
         self._provider_cards: dict[str, CloudProviderCard] = {}
         self._build_ui()
 
@@ -1044,8 +1048,21 @@ class SettingsScreen(QWidget):
             card.remove_requested.connect(self._on_remove_provider_key)
             card.test_requested.connect(self._on_test_provider_connection)
             card.enabled_toggled.connect(self._on_provider_enabled_toggled)
+            if pid in ("gemini", "openai", "groq"):
+                card.model_combo.currentTextChanged.connect(
+                    lambda txt, p=pid: self._on_card_model_changed(p, txt)
+                )
             self._provider_cards[pid] = card
             form.addRow(card)
+        self.gemini_model_input.textChanged.connect(
+            lambda txt: self._on_top_model_changed("gemini", txt)
+        )
+        self.openai_model_input.textChanged.connect(
+            lambda txt: self._on_top_model_changed("openai", txt)
+        )
+        self.groq_model_input.textChanged.connect(
+            lambda txt: self._on_top_model_changed("groq", txt)
+        )
         self.refresh_cloud_provider_cards()
 
         self.theme_combo = QComboBox()
@@ -1232,14 +1249,40 @@ class SettingsScreen(QWidget):
         root.addWidget(scroll, stretch=1)
 
         note = QLabel(
-            "SECURITY NOTICE: API KEYS ARE READ FROM .ENV ONLY. MICROPHONE AUDIO IS PROCESSED LOCALLY."
+            "SECURITY NOTICE: API KEYS ARE STORED IN OS CREDENTIAL MANAGER (OR LEGACY .ENV), NEVER IN CONFIG.JSON."
         )
         note.setObjectName("HeaderSubtitle")
         root.addWidget(note)
 
+        self.config_info_label = QLabel("")
+        self.config_info_label.setObjectName("HeaderSubtitle")
+        self.config_info_label.setWordWrap(True)
+        root.addWidget(self.config_info_label)
+
+        btn_bar = QHBoxLayout()
+        self.validate_cfg_button = QPushButton("[ VALIDATE ]")
+        self.validate_cfg_button.clicked.connect(self._on_validate_config)
+        self.refresh_cfg_button = QPushButton("[ REFRESH ]")
+        self.refresh_cfg_button.clicked.connect(self._on_refresh_config)
+        self.export_cfg_button = QPushButton("[ EXPORT SETTINGS ]")
+        self.export_cfg_button.clicked.connect(self._on_export_config)
+        self.import_cfg_button = QPushButton("[ IMPORT SETTINGS ]")
+        self.import_cfg_button.clicked.connect(self._on_import_config)
+        self.reset_cfg_button = QPushButton("[ RESET TO DEFAULT ]")
+        self.reset_cfg_button.setObjectName("DangerButton")
+        self.reset_cfg_button.clicked.connect(self._on_reset_config)
         apply_btn = QPushButton("[ APPLY CONFIGURATION ]")
         apply_btn.clicked.connect(self._on_apply)
-        root.addWidget(apply_btn, alignment=Qt.AlignmentFlag.AlignRight)
+
+        btn_bar.addWidget(self.validate_cfg_button)
+        btn_bar.addWidget(self.refresh_cfg_button)
+        btn_bar.addWidget(self.export_cfg_button)
+        btn_bar.addWidget(self.import_cfg_button)
+        btn_bar.addWidget(self.reset_cfg_button)
+        btn_bar.addStretch(1)
+        btn_bar.addWidget(apply_btn)
+        root.addLayout(btn_bar)
+        self.refresh_config_info()
 
     def sync_from_settings(self, settings: Settings) -> None:
         """Update form fields when provider or model changes from the main bar."""
@@ -1255,6 +1298,103 @@ class SettingsScreen(QWidget):
         self.ollama_model_input.setText(settings.ollama_model)
         self.free_mode_checkbox.setChecked(settings.free_mode_only)
         self.refresh_cloud_provider_cards()
+        self.refresh_config_info()
+
+    def refresh_config_info(self) -> None:
+        if self._config_manager is None:
+            self.config_info_label.setText(
+                f"ACTIVE: {self._settings.provider.upper()} | STORAGE: IN-MEMORY"
+            )
+            return
+        last_saved = self._config_manager.last_saved_at or "not yet saved"
+        self.config_info_label.setText(
+            f"STORAGE: {self._config_manager.config_path} | "
+            f"LAST SAVED: {last_saved} | "
+            f"ACTIVE: {self._settings.provider.upper()}"
+        )
+
+    def _on_card_model_changed(self, provider_id: str, text: str) -> None:
+        target_map = {
+            "gemini": self.gemini_model_input,
+            "openai": self.openai_model_input,
+            "groq": self.groq_model_input,
+        }
+        line_edit = target_map.get(provider_id)
+        if line_edit is not None and line_edit.text() != text:
+            line_edit.blockSignals(True)
+            line_edit.setText(text)
+            line_edit.blockSignals(False)
+
+    def _on_top_model_changed(self, provider_id: str, text: str) -> None:
+        card = self._provider_cards.get(provider_id)
+        if card is not None and card.model_combo.currentText() != text:
+            card.model_combo.blockSignals(True)
+            card.model_combo.setCurrentText(text)
+            card.model_combo.blockSignals(False)
+
+    def _on_validate_config(self) -> None:
+        errs = (
+            self._config_manager.validate()
+            if self._config_manager is not None
+            else self._settings.validate()
+        )
+        if errs:
+            QMessageBox.warning(self, "CONFIGURATION VALIDATION", "\n".join(errs))
+        else:
+            QMessageBox.information(self, "CONFIGURATION VALIDATION", "All settings are valid.")
+
+    def _on_refresh_config(self) -> None:
+        if self._config_manager is not None:
+            self._config_manager.reload()
+            self.sync_from_settings(self._config_manager.to_settings())
+            self.config_reloaded.emit()
+
+    def _on_export_config(self) -> None:
+        if self._config_manager is None:
+            return
+        chosen, _ = QFileDialog.getSaveFileName(
+            self, "Export ZETRO Settings (Secrets Excluded)", "zetro_config_export.json", "JSON (*.json)"
+        )
+        if not chosen:
+            return
+        self._config_manager.export_config(Path(chosen))
+        QMessageBox.information(self, "EXPORT COMPLETE", f"Exported non-secret settings to:\n{chosen}")
+
+    def _on_import_config(self) -> None:
+        if self._config_manager is None:
+            return
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "Import ZETRO Settings", "", "JSON (*.json)"
+        )
+        if not chosen:
+            return
+        reply = QMessageBox.question(
+            self,
+            "CONFIRM IMPORT",
+            "Importing settings will overwrite current non-secret configuration. Continue?",
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._config_manager.import_config(Path(chosen))
+            self.sync_from_settings(self._config_manager.to_settings())
+            self.config_reloaded.emit()
+        except Exception as exc:
+            QMessageBox.warning(self, "IMPORT FAILED", str(exc))
+
+    def _on_reset_config(self) -> None:
+        if self._config_manager is None:
+            return
+        reply = QMessageBox.question(
+            self,
+            "CONFIRM RESET",
+            "Reset all non-secret settings to defaults? (API keys in OS Credential Manager are kept.)",
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._config_manager.reset_to_defaults()
+        self.sync_from_settings(self._config_manager.to_settings())
+        self.config_reloaded.emit()
 
     def refresh_cloud_provider_cards(self) -> None:
         """Refresh masked key indicators and model selections without displaying any key."""
@@ -1497,3 +1637,4 @@ class SettingsScreen(QWidget):
         self._theme = new_theme
         self._voice = new_voice
         self.settings_applied.emit(new_settings, new_theme, new_voice)
+        self.refresh_config_info()

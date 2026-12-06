@@ -7,13 +7,9 @@ import sys
 
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from config.config_manager import ConfigManager
 from config.logging_config import setup_logging
-from config.preferences import (
-    load_permission_preferences,
-    load_user_preferences,
-    load_voice_preferences,
-)
-from config.settings import Settings, get_settings
+from config.settings import Settings
 from core.brain import ZetroBrain
 from core.health import run_health_check
 from core.router import AIRouter
@@ -25,15 +21,19 @@ from security.permissions import PermissionManager
 from tasks.manager import TaskManager
 
 
-def launch_gui(settings: Settings | None = None) -> int:
+def launch_gui(
+    settings: Settings | None = None,
+    config_manager: ConfigManager | None = None,
+) -> int:
     """Initialize services and start the ZETRO RobCo/Pip-Boy desktop GUI."""
-    active_settings = settings if settings is not None else load_user_preferences(get_settings())
+    cm = config_manager if config_manager is not None else (ConfigManager() if settings is None else None)
+    active_settings = settings if settings is not None else cm.to_settings()
     logger = setup_logging(
         log_level=active_settings.log_level,
         log_dir=active_settings.log_dir,
     )
 
-    theme = ThemeConfig()
+    theme = cm.to_theme_config() if cm is not None else ThemeConfig()
     app = QApplication.instance()
     owns_app = app is None
     if app is None:
@@ -73,8 +73,17 @@ def launch_gui(settings: Settings | None = None) -> int:
             type(exc).__name__,
         )
 
-    voice_settings = load_voice_preferences()
-    perm_mode, perm_dirs = load_permission_preferences(active_settings.allowed_dirs)
+    voice_settings = cm.to_voice_settings() if cm is not None else None
+    if cm is not None:
+        perm_mode, perm_dirs = cm.to_permission_settings(active_settings.allowed_dirs)
+        win_w, win_h = cm.to_ui_geometry()
+    else:
+        from config.preferences import load_permission_preferences, load_voice_preferences
+
+        voice_settings = load_voice_preferences()
+        perm_mode, perm_dirs = load_permission_preferences(active_settings.allowed_dirs)
+        win_w, win_h = 1240, 800
+
     permission_manager = PermissionManager(
         allowed_dirs=perm_dirs,
         require_confirmation=active_settings.require_confirmation,
@@ -88,12 +97,15 @@ def launch_gui(settings: Settings | None = None) -> int:
         voice_settings=voice_settings,
         task_manager=task_manager,
         permission_manager=permission_manager,
+        config_manager=cm,
     )
+    window.resize(win_w, win_h)
     window.show()
     logger.info(
-        "Started ZETRO GUI (provider=%s, model=%s)",
+        "Started ZETRO GUI (provider=%s, model=%s, config=%s)",
         brain.active_provider_name,
         brain.active_model_name,
+        cm.config_path if cm is not None else "in-memory",
     )
     return app.exec() if owns_app else 0
 

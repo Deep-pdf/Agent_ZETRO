@@ -6,6 +6,7 @@ import argparse
 from dataclasses import replace
 import sys
 
+from config.config_manager import ConfigManager
 from config.logging_config import setup_logging
 from config.settings import get_settings
 from core.brain import ZetroBrain
@@ -28,9 +29,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--provider",
-        choices=("auto", "gemini", "openai", "ollama", "cloud", "local"),
+        choices=("auto", "gemini", "openai", "groq", "ollama", "cloud", "local"),
         default=None,
-        help="Override ZETRO_PROVIDER for this session ('auto', 'gemini', 'openai', or 'ollama').",
+        help="Override ZETRO_PROVIDER for this session.",
     )
     parser.add_argument(
         "--gui",
@@ -192,19 +193,51 @@ def run_terminal_chat(brain: ZetroBrain) -> int:
         if _handle_memory_command(user_input, brain):
             continue
 
+        if lowered.startswith("/settings"):
+            parts = user_input.split()
+            sub = parts[1].lower() if len(parts) > 1 else "show"
+            if sub == "show":
+                print(
+                    f"Provider: {brain.active_provider_name} | Model: {brain.active_model_name}\n"
+                )
+            elif sub == "validate":
+                errs = brain.router._settings.validate()
+                print(("Settings valid.\n") if not errs else ("Invalid: " + "; ".join(errs) + "\n"))
+            continue
+
+        if lowered.startswith("/model"):
+            parts = user_input.split(maxsplit=2)
+            if len(parts) < 2 or parts[1].lower() == "show":
+                print(f"Active model: {brain.active_model_name} (provider: {brain.active_provider_name})\n")
+                continue
+            if parts[1].lower() == "set" and len(parts) >= 3:
+                new_model = parts[2].strip()
+                cm = ConfigManager()
+                if brain.active_provider_name == "auto":
+                    print("[Error] Cannot set model while provider is 'auto'.\n")
+                    continue
+                cm.set_model(brain.active_provider_name, new_model)
+                brain.update_router(AIRouter(cm.to_settings()))
+                print(f"Model set to '{new_model}' for {brain.active_provider_name}.\n")
+                continue
+
         if lowered.startswith("/provider"):
-            parts = user_input.split(maxsplit=1)
-            if len(parts) < 2:
+            parts = user_input.split()
+            if len(parts) < 2 or parts[1].lower() == "status":
                 print(
                     f"Active provider: {brain.active_provider_name} "
-                    f"(model: {brain.active_model_name}). "
-                    "Usage: /provider auto | /provider gemini | /provider openai | /provider ollama\n"
+                    f"(model: {brain.active_model_name}).\n"
                 )
                 continue
+            if parts[1].lower() == "list":
+                print("Supported providers: auto, gemini, openai, groq, ollama\n")
+                continue
+            target = parts[2] if (parts[1].lower() == "set" and len(parts) >= 3) else parts[1]
             try:
-                status_msg = brain.switch_provider(parts[1])
+                status_msg = brain.switch_provider(target)
+                ConfigManager().set_provider(brain.active_provider_name)
                 print(f"{status_msg}\n")
-            except ProviderError as exc:
+            except (ProviderError, ValueError) as exc:
                 print(f"[Error] {exc}\n")
             continue
 
@@ -220,7 +253,8 @@ def run_terminal_chat(brain: ZetroBrain) -> int:
 def main(argv: list[str] | None = None) -> int:
     """Initialize ZETRO configuration, logging, memory, and run the requested mode."""
     args = parse_args(argv)
-    settings = get_settings()
+    cm = ConfigManager()
+    settings = cm.to_settings()
     if args.provider is not None:
         settings = replace(settings, provider=args.provider)
 
@@ -234,7 +268,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.gui:
         from interface.app import launch_gui
 
-        return launch_gui(settings)
+        return launch_gui(
+            settings=settings if args.provider is not None else None,
+            config_manager=cm,
+        )
 
     report = run_health_check(settings)
     if not report.is_healthy:
