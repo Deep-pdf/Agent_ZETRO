@@ -200,7 +200,15 @@ class ToolRegistry:
         if spec.operation_type != FileOperation.NONE and spec.path_arg_name:
             raw_path = args.get(spec.path_arg_name)
             if isinstance(raw_path, str):
-                if spec.name == "search_files" and raw_path.strip() in {"*", "GLOBAL", "global"}:
+                _search_tools = {
+                    "search_files",
+                    "search_files_by_name",
+                    "search_files_by_extension",
+                    "search_files_by_content",
+                }
+                if spec.name in _search_tools and not raw_path.strip():
+                    resolved_args[spec.path_arg_name] = ""
+                elif spec.name in _search_tools and raw_path.strip() in {"*", "GLOBAL", "global"}:
                     if not permission_manager.is_global_scope:
                         return PermissionCheckResult(
                             valid=False,
@@ -209,15 +217,17 @@ class ToolRegistry:
                             target_path=raw_path,
                             error="Global drive search requires FULL CONTROL mode.",
                         )
+                    resolved_args[spec.path_arg_name] = "*"
                 else:
                     expected_kind = (
                         "dir"
-                        if spec.name in {"list_directory", "search_files", "rename_directory", "move_directory"}
+                        if spec.name in {"list_directory", "rename_directory", "move_directory"} | _search_tools
                         else (
                             "file"
                             if spec.name
                             in {
                                 "read_file",
+                                "get_file_metadata",
                                 "edit_text_file",
                                 "overwrite_file",
                                 "append_file",
@@ -403,6 +413,21 @@ class ToolRegistry:
         try:
             args = check.resolved_args if check.resolved_args is not None else self.validate_args(spec, raw_args)
             result = spec.handler(permission_manager=permission_manager, **args)
+            if result.success and (
+                result.files_changed
+                or spec.operation_type
+                in {
+                    FileOperation.CREATE_DIR,
+                    FileOperation.CREATE_FILE,
+                    FileOperation.MODIFY,
+                    FileOperation.OVERWRITE,
+                    FileOperation.MOVE,
+                    FileOperation.DELETE,
+                }
+            ):
+                from tools.search_service import invalidate_search_cache
+
+                invalidate_search_cache()
             permission_manager.log_invocation(
                 name,
                 result.success,

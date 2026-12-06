@@ -282,7 +282,10 @@ class ZetroMainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.status_screen = StatusScreen(self._settings, self._brain, self._start_time)
         self.terminal_screen = TerminalScreen(self._theme)
-        self.tasks_screen = TasksScreen(self._task_manager)
+        self.tasks_screen = TasksScreen(
+            self._task_manager,
+            permission_manager=self._permission_manager,
+        )
         self.memory_screen = MemoryScreen(self._brain.memory_manager)
         self.modules_screen = ModulesScreen(
             router=self._brain.router,

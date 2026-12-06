@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from pathlib import Path
+
+from PySide6.QtCore import QThread, Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -22,8 +25,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from interface.worker import FileSearchWorker
+from security.permissions import PermissionManager
 from tasks.manager import TaskManager
 from tasks.models import TaskRecord, TaskStatus
+from tools.search_service import invalidate_search_cache
 
 
 class TasksScreen(QWidget):
@@ -49,12 +55,24 @@ class TasksScreen(QWidget):
         "ARCHIVED",
     )
 
-    def __init__(self, task_manager: TaskManager | None, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        task_manager: TaskManager | None,
+        parent: QWidget | None = None,
+        permission_manager: PermissionManager | None = None,
+    ) -> None:
         super().__init__(parent)
         self._manager = task_manager
+        self._permissions = permission_manager
         self._selected_task_id: str | None = None
+        self._search_thread: QThread | None = None
+        self._search_worker: FileSearchWorker | None = None
         self._build_ui()
         self.refresh()
+
+    def set_permission_manager(self, permission_manager: PermissionManager) -> None:
+        """Attach the live PermissionManager for GUI file searches."""
+        self._permissions = permission_manager
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -213,6 +231,56 @@ class TasksScreen(QWidget):
         splitter.addWidget(detail_panel)
         splitter.setSizes([360, 620])
         root.addWidget(splitter, stretch=1)
+
+        # Smart File Search panel (non-blocking, cancellable)
+        search_panel = QFrame()
+        search_panel.setObjectName("PipPanel")
+        search_layout = QVBoxLayout(search_panel)
+        search_layout.setContentsMargins(10, 8, 10, 8)
+        search_layout.setSpacing(6)
+
+        search_bar = QHBoxLayout()
+        search_bar.setSpacing(6)
+        search_hdr = QLabel("SMART FILE SEARCH >")
+        search_hdr.setObjectName("SectionBracket")
+        search_bar.addWidget(search_hdr)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Find deep.txt, deep, Python scripts in Downloads, or 'containing report'...")
+        self.search_input.returnPressed.connect(self._on_search_clicked)
+        search_bar.addWidget(self.search_input, stretch=1)
+
+        self.search_button = QPushButton("[ SEARCH ]")
+        self.search_button.clicked.connect(self._on_search_clicked)
+        search_bar.addWidget(self.search_button)
+
+        self.search_cancel_button = QPushButton("[ CANCEL ]")
+        self.search_cancel_button.setEnabled(False)
+        self.search_cancel_button.clicked.connect(self._on_search_cancel_clicked)
+        search_bar.addWidget(self.search_cancel_button)
+
+        self.reindex_button = QPushButton("[ REINDEX ]")
+        self.reindex_button.clicked.connect(self._on_reindex_clicked)
+        search_bar.addWidget(self.reindex_button)
+
+        self.open_folder_button = QPushButton("[ OPEN FOLDER ]")
+        self.open_folder_button.setEnabled(False)
+        self.open_folder_button.clicked.connect(self._on_open_folder_clicked)
+        search_bar.addWidget(self.open_folder_button)
+        search_layout.addLayout(search_bar)
+
+        self.search_status_label = QLabel("SCOPE: READY | Enter a filename or natural-language query")
+        self.search_status_label.setObjectName("PromptLabel")
+        search_layout.addWidget(self.search_status_label)
+
+        self.search_results_list = QListWidget()
+        self.search_results_list.setMaximumHeight(130)
+        self.search_results_list.currentRowChanged.connect(
+            lambda row: self.open_folder_button.setEnabled(row >= 0)
+        )
+        self.search_results_list.itemDoubleClicked.connect(lambda _item: self._on_open_folder_clicked())
+        search_layout.addWidget(self.search_results_list)
+        root.addWidget(search_panel)
 
     def _on_create_clicked(self) -> None:
         text = self.new_task_input.text().strip()
@@ -418,3 +486,97 @@ class TasksScreen(QWidget):
             self.report_view.setPlainText(
                 f"Task {task.id} is currently {task.status}.\nFinal report will be generated when execution finishes."
             )
+
+    def _on_search_clicked(self, *, use_cache: bool = True) -> None:
+        query_text = self.search_input.text().strip()
+        if not query_text:
+            self.search_status_label.setText("Enter a filename or search query first.")
+            return
+        if self._search_thread is not None and self._search_thread.isRunning():
+            return
+
+        pm = self._permissions or PermissionManager()
+        self.search_results_list.clear()
+        self.open_folder_button.setEnabled(False)
+        self.search_button.setEnabled(False)
+        self.search_cancel_button.setEnabled(True)
+        scope_mode = "FULL CONTROL" if pm.is_global_scope else "RESTRICTED"
+        self.search_status_label.setText(f"SEARCHING ({scope_mode})...")
+
+        thread = QThread(self)
+        worker = FileSearchWorker(pm, query_text=query_text, use_cache=use_cache)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progress.connect(self._on_search_progress)
+        worker.finished.connect(self._on_search_finished)
+        worker.error.connect(self._on_search_error)
+        worker.finished.connect(thread.quit)
+        worker.error.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(self._cleanup_search_thread)
+        self._search_thread = thread
+        self._search_worker = worker
+        thread.start()
+
+    def _on_search_cancel_clicked(self) -> None:
+        if self._search_worker is not None:
+            self._search_worker.cancel()
+            self.search_status_label.setText("CANCELLING SEARCH...")
+
+    def _on_reindex_clicked(self) -> None:
+        invalidate_search_cache()
+        if self.search_input.text().strip():
+            self._on_search_clicked(use_cache=False)
+        else:
+            self.search_status_label.setText("SEARCH INDEX CLEARED | Ready for fresh search")
+
+    def _on_search_progress(self, dirs_scanned: int, files_scanned: int, current_root: str) -> None:
+        self.search_status_label.setText(
+            f"SCANNING: {current_root} | dirs={dirs_scanned}, files={files_scanned}"
+        )
+
+    def _on_search_finished(self, summary) -> None:
+        self.search_button.setEnabled(True)
+        self.search_cancel_button.setEnabled(False)
+        self.search_results_list.clear()
+        for item in summary.items:
+            row = QListWidgetItem(
+                f"{item.path}  [{item.match_type} | {item.size_bytes} B]"
+            )
+            row.setData(Qt.ItemDataRole.UserRole, item.path)
+            self.search_results_list.addItem(row)
+
+        roots_txt = ", ".join(summary.roots_searched[:3]) if summary.roots_searched else "none"
+        if summary.cancelled:
+            self.search_status_label.setText(
+                f"CANCELLED | {len(summary.items)} partial match(es) | dirs={summary.directories_scanned}"
+            )
+        elif summary.incomplete_search:
+            self.search_status_label.setText(
+                f"INCOMPLETE ({summary.inaccessible_skipped} skipped) | {len(summary.items)} match(es) | roots: {roots_txt}"
+            )
+        else:
+            self.search_status_label.setText(
+                f"DONE | {len(summary.items)} match(es) | dirs={summary.directories_scanned}, files={summary.files_scanned} | roots: {roots_txt}"
+            )
+
+    def _on_search_error(self, msg: str) -> None:
+        self.search_button.setEnabled(True)
+        self.search_cancel_button.setEnabled(False)
+        self.search_status_label.setText(f"ERROR: {msg}")
+
+    def _cleanup_search_thread(self) -> None:
+        if self._search_thread is not None:
+            self._search_thread.deleteLater()
+        self._search_thread = None
+        self._search_worker = None
+
+    def _on_open_folder_clicked(self) -> None:
+        item = self.search_results_list.currentItem()
+        if item is None:
+            return
+        file_path = item.data(Qt.ItemDataRole.UserRole)
+        if not file_path:
+            return
+        parent_dir = str(Path(str(file_path)).parent)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(parent_dir))

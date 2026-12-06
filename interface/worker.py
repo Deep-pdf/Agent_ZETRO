@@ -21,7 +21,9 @@ from core.discovery import (
     verify_openai,
 )
 from providers.base_provider import ProviderError
+from security.permissions import PermissionManager
 from tasks.models import TaskStatus
+from tools.search_service import parse_search_query, search_filesystem_smart
 from voice.config import VoiceSettings
 from voice.stt import LocalSTT, STTError, TranscriptionResult
 from voice.tts import LocalTTS, TTSError
@@ -335,3 +337,46 @@ class TTSWorker(QObject):
             self.error.emit(str(exc))
         except Exception as exc:
             self.error.emit(f"Speech output error: {type(exc).__name__}")
+
+
+class FileSearchWorker(QObject):
+    """Runs ZETRO's smart filesystem search engine asynchronously on a worker thread."""
+
+    progress = Signal(int, int, str)  # dirs_scanned, files_scanned, current_root
+    finished = Signal(object)  # SearchResultSummary
+    error = Signal(str)
+
+    def __init__(
+        self,
+        permission_manager: PermissionManager,
+        query_text: str,
+        directory: str = "",
+        use_cache: bool = True,
+    ) -> None:
+        super().__init__()
+        self._permissions = permission_manager
+        self._query_text = query_text
+        self._directory = directory
+        self._use_cache = use_cache
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        """Request cancellation of the active search."""
+        self._cancel_event.set()
+
+    @Slot()
+    def run(self) -> None:
+        """Execute smart filesystem search and emit progress/results."""
+        try:
+            parsed = parse_search_query(self._query_text)
+            summary = search_filesystem_smart(
+                permission_manager=self._permissions,
+                query=parsed,
+                directory=self._directory.strip() or None,
+                cancel_event=self._cancel_event,
+                on_progress=lambda d, f, r: self.progress.emit(d, f, r),
+                use_cache=self._use_cache,
+            )
+            self.finished.emit(summary)
+        except Exception as exc:
+            self.error.emit(f"Search failed ({type(exc).__name__}): {exc}")

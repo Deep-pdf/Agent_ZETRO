@@ -63,7 +63,14 @@ class OperationSpec:
         }
 
 
-_READ_ONLY_DISCOVERY: tuple[str, ...] = ("list_directory", "search_files")
+_READ_ONLY_DISCOVERY: tuple[str, ...] = (
+    "list_directory",
+    "search_files",
+    "search_files_by_name",
+    "search_files_by_extension",
+    "search_files_by_content",
+    "get_file_metadata",
+)
 
 OPERATION_ALLOWED_TOOLS: dict[str, tuple[str, ...]] = {
     FilesystemIntent.RENAME_FILE: ("rename_file", *_READ_ONLY_DISCOVERY),
@@ -78,9 +85,16 @@ OPERATION_ALLOWED_TOOLS: dict[str, tuple[str, ...]] = {
     FilesystemIntent.CREATE_FILE: ("create_text_file", "create_directory", *_READ_ONLY_DISCOVERY),
     FilesystemIntent.CREATE_DIRECTORY: ("create_directory", *_READ_ONLY_DISCOVERY),
     FilesystemIntent.DELETE_FILE: ("delete_file", *_READ_ONLY_DISCOVERY),
-    FilesystemIntent.READ_FILE: ("read_file", *_READ_ONLY_DISCOVERY),
+    FilesystemIntent.READ_FILE: ("read_file", "get_file_metadata", *_READ_ONLY_DISCOVERY),
     FilesystemIntent.LIST_DIRECTORY: ("list_directory",),
-    FilesystemIntent.SEARCH_FILES: ("search_files",),
+    FilesystemIntent.SEARCH_FILES: (
+        "search_files_by_name",
+        "search_files_by_extension",
+        "search_files_by_content",
+        "search_files",
+        "list_directory",
+        "get_file_metadata",
+    ),
 }
 
 _COMPATIBLE_TOOLS: dict[str, frozenset[str]] = {

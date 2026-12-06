@@ -28,6 +28,7 @@ from tasks.intent import (
 from tasks.manager import TaskManager
 from tasks.models import TaskStatus
 from tools.registry import ToolRegistry, ToolResult
+from tools.search_service import parse_search_query
 
 
 @dataclass(frozen=True)
@@ -219,6 +220,11 @@ class TaskExecutor:
             intent_block += (
                 "Sequential Plan: (1) Call overwrite_file on the source file first. "
                 "(2) Only after overwrite_file succeeds, call copy_file to copy the updated file to the destination directory.\n"
+            )
+        elif op_spec.operation == FilesystemIntent.SEARCH_FILES:
+            intent_block += (
+                "Search Guidance: Do NOT guess file paths. Call search_files_by_name (for filename/natural-language queries), "
+                "search_files_by_extension, or search_files_by_content.\n"
             )
 
         return (
@@ -706,6 +712,24 @@ class TaskExecutor:
             # Path B: JSON-structured planning fallback (or direct text answer)
             parsed = _extract_json_object(ai_resp.content)
             if parsed is None:
+                if op_spec.operation == FilesystemIntent.SEARCH_FILES and not actions_performed:
+                    return self._run_deterministic_search_fallback(
+                        task_id=task_id,
+                        step=step,
+                        request_text=request_text,
+                        op_spec=op_spec,
+                        last_provider=last_provider,
+                        last_model=last_model,
+                        last_reason=last_reason,
+                        actions_performed=actions_performed,
+                        files_changed=files_changed,
+                        warnings=warnings,
+                        succeeded_tools=succeeded_tools,
+                        cancel_evt=cancel_evt,
+                        emit_update=emit_update,
+                        on_approval_requested=on_approval_requested,
+                        on_disambiguation_requested=on_disambiguation_requested,
+                    )
                 if (
                     op_spec.operation == FilesystemIntent.OVERWRITE_AND_COPY
                     and "copy_file" not in succeeded_tools
@@ -784,6 +808,28 @@ class TaskExecutor:
                 action = "tool_call"
 
             if action == "final_answer":
+                if (
+                    op_spec.operation == FilesystemIntent.SEARCH_FILES
+                    and not actions_performed
+                    and not warnings
+                ):
+                    return self._run_deterministic_search_fallback(
+                        task_id=task_id,
+                        step=step,
+                        request_text=request_text,
+                        op_spec=op_spec,
+                        last_provider=last_provider,
+                        last_model=last_model,
+                        last_reason=last_reason,
+                        actions_performed=actions_performed,
+                        files_changed=files_changed,
+                        warnings=warnings,
+                        succeeded_tools=succeeded_tools,
+                        cancel_evt=cancel_evt,
+                        emit_update=emit_update,
+                        on_approval_requested=on_approval_requested,
+                        on_disambiguation_requested=on_disambiguation_requested,
+                    )
                 answer = str(parsed.get("answer", "")).strip() or ai_resp.content
                 if (
                     op_spec.operation == FilesystemIntent.OVERWRITE_AND_COPY
@@ -912,6 +958,129 @@ class TaskExecutor:
             task_id=task_id,
             request_text=request_text,
             answer=summary,
+            provider=last_provider,
+            model=last_model,
+            routing_reason=last_reason,
+            actions_performed=actions_performed,
+            files_changed=files_changed,
+            warnings=warnings,
+            emit_update=emit_update,
+        )
+
+    def _run_deterministic_search_fallback(
+        self,
+        *,
+        task_id: str,
+        step: int,
+        request_text: str,
+        op_spec: OperationSpec,
+        last_provider: str,
+        last_model: str,
+        last_reason: str,
+        actions_performed: list[str],
+        files_changed: list[str],
+        warnings: list[str],
+        succeeded_tools: list[str],
+        cancel_evt: threading.Event,
+        emit_update: Callable[[], None],
+        on_approval_requested: Callable[[str], None] | None,
+        on_disambiguation_requested: Callable[[str, str, tuple[str, ...]], None] | None,
+    ) -> ExecutionOutcome:
+        """Execute deterministic smart search when an AI model does not invoke a search tool."""
+        parsed_q = parse_search_query(request_text)
+        if parsed_q.search_kind == "content" and parsed_q.content_query:
+            tool_name = "search_files_by_content"
+            tool_args: dict[str, Any] = {
+                "content_query": parsed_q.content_query,
+                "directory": parsed_q.location or "",
+                "extensions": parsed_q.extension or "",
+                "filename_hint": parsed_q.filename or "",
+            }
+        elif parsed_q.search_kind == "extension" and parsed_q.extension:
+            tool_name = "search_files_by_extension"
+            tool_args = {
+                "extensions": parsed_q.extension,
+                "directory": parsed_q.location or "",
+                "filename_hint": parsed_q.filename or "",
+            }
+        else:
+            tool_name = "search_files_by_name"
+            tool_args = {
+                "query": request_text,
+                "directory": parsed_q.location or "",
+                "exact_only": parsed_q.exact_only,
+            }
+
+        self._tasks.add_step_event(task_id, f"Running deterministic search ({tool_name})")
+        outcome_or_json = self._run_validated_tool(
+            task_id=task_id,
+            step=step,
+            request_text=request_text,
+            op_spec=op_spec,
+            tool_name=tool_name,
+            raw_args=tool_args,
+            last_provider=last_provider,
+            last_model=last_model,
+            actions_performed=actions_performed,
+            files_changed=files_changed,
+            warnings=warnings,
+            succeeded_tools=succeeded_tools,
+            cancel_evt=cancel_evt,
+            emit_update=emit_update,
+            on_approval_requested=on_approval_requested,
+            on_disambiguation_requested=on_disambiguation_requested,
+        )
+        if isinstance(outcome_or_json, ExecutionOutcome):
+            return outcome_or_json
+
+        try:
+            payload = json.loads(outcome_or_json)
+        except json.JSONDecodeError:
+            payload = {}
+
+        if not payload.get("success", False):
+            err_msg = str(payload.get("error") or "Filesystem search failed.")
+            self._tasks.fail_task(
+                task_id,
+                error_text=err_msg,
+                provider=last_provider,
+                model=last_model,
+                actions_performed=actions_performed,
+            )
+            emit_update()
+            return ExecutionOutcome(task_id=task_id, status=TaskStatus.FAILED, error=err_msg)
+
+        output = payload.get("output") or {}
+        matches = output.get("matches") or []
+        items = output.get("items") or []
+        roots = output.get("roots_searched") or []
+        skipped = output.get("skipped_locations") or []
+        incomplete = bool(output.get("incomplete_search", False))
+
+        if matches:
+            lines = [f"Found {len(matches)} matching file(s):"]
+            for idx, item in enumerate(items[:20], start=1):
+                path_str = item.get("path", "")
+                match_type = item.get("match_type", "")
+                lines.append(f"{idx}. {path_str} [{match_type}]")
+            if not items:
+                for idx, path_str in enumerate(matches[:20], start=1):
+                    lines.append(f"{idx}. {path_str}")
+            if incomplete and skipped:
+                lines.append(
+                    f"Note: Search skipped {len(skipped)} inaccessible location(s): {', '.join(skipped[:5])}."
+                )
+            answer = "\n".join(lines)
+        else:
+            roots_text = ", ".join(roots) if roots else "configured directories"
+            answer = f"No matching files found in: {roots_text}."
+            if incomplete and skipped:
+                answer += f" Search was incomplete; skipped inaccessible location(s): {', '.join(skipped[:5])}."
+
+        return self._finalize_success(
+            task_id=task_id,
+            request_text=request_text,
+            answer=answer,
             provider=last_provider,
             model=last_model,
             routing_reason=last_reason,

@@ -12,7 +12,13 @@ import sys
 
 from security.permissions import FileOperation, PermissionManager
 from tools.registry import ToolParameter, ToolRegistry, ToolResult, ToolSpec
-from tools.search_service import SEARCHABLE_TEXT_EXTENSIONS, search_filesystem
+from tools.search_service import (
+    SEARCHABLE_TEXT_EXTENSIONS,
+    SearchQuery,
+    parse_search_query,
+    search_filesystem,
+    search_filesystem_smart,
+)
 
 SUPPORTED_TEXT_EXTENSIONS: frozenset[str] = SEARCHABLE_TEXT_EXTENSIONS
 
@@ -69,11 +75,138 @@ def _tool_search_files(
             "directory": directory,
             "pattern": pattern,
             "matches": list(summary.matches),
+            "items": [item.to_dict() for item in summary.items],
             "directories_scanned": summary.directories_scanned,
             "files_scanned": summary.files_scanned,
             "inaccessible_skipped": summary.inaccessible_skipped,
+            "skipped_locations": list(summary.skipped_locations),
+            "incomplete_search": summary.incomplete_search,
             "truncated": summary.truncated,
             "roots_searched": list(summary.roots_searched),
+        },
+    )
+
+
+def _format_smart_search_result(summary, extra: dict[str, object] | None = None) -> ToolResult:
+    payload: dict[str, object] = {
+        "matches": list(summary.matches),
+        "items": [item.to_dict() for item in summary.items],
+        "directories_scanned": summary.directories_scanned,
+        "files_scanned": summary.files_scanned,
+        "inaccessible_skipped": summary.inaccessible_skipped,
+        "skipped_locations": list(summary.skipped_locations),
+        "incomplete_search": summary.incomplete_search,
+        "truncated": summary.truncated,
+        "roots_searched": list(summary.roots_searched),
+    }
+    if extra:
+        payload.update(extra)
+    return ToolResult(success=True, output=payload)
+
+
+def _tool_search_files_by_name(
+    permission_manager: PermissionManager,
+    query: str,
+    directory: str = "",
+    exact_only: bool = False,
+) -> ToolResult:
+    if not query.strip():
+        return ToolResult(success=False, error="Search query is required.")
+    parsed = parse_search_query(query)
+    if exact_only and not parsed.exact_only:
+        parsed = SearchQuery(
+            filename=parsed.filename,
+            extension=parsed.extension,
+            file_type=parsed.file_type,
+            location=parsed.location,
+            content_query=parsed.content_query,
+            exact_only=True,
+            search_kind=parsed.search_kind,
+        )
+    summary = search_filesystem_smart(
+        permission_manager=permission_manager,
+        query=parsed,
+        directory=directory.strip() or None,
+    )
+    return _format_smart_search_result(
+        summary,
+        extra={
+            "query": query,
+            "directory": directory.strip() or parsed.location,
+            "parsed_query": {
+                "filename": parsed.filename,
+                "extension": parsed.extension,
+                "file_type": parsed.file_type,
+                "location": parsed.location,
+                "exact_only": parsed.exact_only,
+                "search_kind": parsed.search_kind,
+            },
+        },
+    )
+
+
+def _tool_search_files_by_extension(
+    permission_manager: PermissionManager,
+    extensions: str,
+    directory: str = "",
+    filename_hint: str = "",
+) -> ToolResult:
+    if not extensions.strip():
+        return ToolResult(success=False, error="At least one extension is required.")
+    summary = search_filesystem_smart(
+        permission_manager=permission_manager,
+        pattern=filename_hint.strip() or "*",
+        directory=directory.strip() or None,
+        extensions=extensions,
+    )
+    return _format_smart_search_result(
+        summary,
+        extra={"extensions": extensions, "directory": directory.strip(), "filename_hint": filename_hint.strip()},
+    )
+
+
+def _tool_search_files_by_content(
+    permission_manager: PermissionManager,
+    content_query: str,
+    directory: str = "",
+    extensions: str = "",
+    filename_hint: str = "",
+) -> ToolResult:
+    if not content_query.strip():
+        return ToolResult(success=False, error="content_query is required.")
+    summary = search_filesystem_smart(
+        permission_manager=permission_manager,
+        pattern=filename_hint.strip() or "*",
+        directory=directory.strip() or None,
+        extensions=extensions,
+        content_query=content_query,
+    )
+    return _format_smart_search_result(
+        summary,
+        extra={"content_query": content_query, "directory": directory.strip(), "extensions": extensions},
+    )
+
+
+def _tool_get_file_metadata(
+    permission_manager: PermissionManager,
+    path: str,
+) -> ToolResult:
+    target = permission_manager.validate_path(path)
+    if not target.exists():
+        return ToolResult(success=False, error=f"Path not found: {target}")
+    st = target.stat()
+    return ToolResult(
+        success=True,
+        output={
+            "path": str(target),
+            "name": target.name,
+            "stem": target.stem,
+            "extension": target.suffix.lower(),
+            "is_file": target.is_file(),
+            "is_dir": target.is_dir(),
+            "size_bytes": st.st_size,
+            "modified_iso": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "created_iso": datetime.fromtimestamp(st.st_ctime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         },
     )
 
@@ -624,6 +757,61 @@ def create_default_registry() -> ToolRegistry:
             operation_type=FileOperation.LIST,
             path_arg_name="directory",
             handler=_tool_search_files,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="search_files_by_name",
+            description="Smart ranked search for files by natural-language query or filename (handles spaces, underscores, case, and optional extension/location).",
+            parameters=(
+                ToolParameter("query", str, required=True, description="Filename or natural-language search query, e.g. 'deep.txt' or 'deep'"),
+                ToolParameter("directory", str, required=False, description="Optional directory, user folder ('Downloads', 'Desktop', 'Documents'), or '*' for staged search", default=""),
+                ToolParameter("exact_only", bool, required=False, description="Require exact filename or exact stem match", default=False),
+            ),
+            operation_type=FileOperation.LIST,
+            path_arg_name="directory",
+            handler=_tool_search_files_by_name,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="search_files_by_extension",
+            description="Search for files matching one or more extensions (e.g. '.txt,.md').",
+            parameters=(
+                ToolParameter("extensions", str, required=True, description="Comma-separated extensions e.g. '.txt,.py'"),
+                ToolParameter("directory", str, required=False, description="Optional directory, user folder, or '*'", default=""),
+                ToolParameter("filename_hint", str, required=False, description="Optional filename or stem filter", default=""),
+            ),
+            operation_type=FileOperation.LIST,
+            path_arg_name="directory",
+            handler=_tool_search_files_by_extension,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="search_files_by_content",
+            description="Search inside text files for a matching phrase or word.",
+            parameters=(
+                ToolParameter("content_query", str, required=True, description="Text or phrase to search inside files"),
+                ToolParameter("directory", str, required=False, description="Optional directory, user folder, or '*'", default=""),
+                ToolParameter("extensions", str, required=False, description="Optional comma-separated extensions e.g. '.txt,.py'", default=""),
+                ToolParameter("filename_hint", str, required=False, description="Optional filename filter", default=""),
+            ),
+            operation_type=FileOperation.LIST,
+            path_arg_name="directory",
+            handler=_tool_search_files_by_content,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="get_file_metadata",
+            description="Inspect size, timestamps, extension, and type of an existing file or directory.",
+            parameters=(
+                ToolParameter("path", str, required=True, description="File or directory path"),
+            ),
+            operation_type=FileOperation.READ,
+            path_arg_name="path",
+            handler=_tool_get_file_metadata,
         )
     )
     registry.register(
