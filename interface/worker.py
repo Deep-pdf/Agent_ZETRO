@@ -11,10 +11,13 @@ from PySide6.QtCore import QObject, Signal, Slot
 from config.settings import Settings
 from core.brain import ZetroBrain
 from core.discovery import (
+    ConnectionStatus,
     DiscoverySnapshot,
+    ProviderStatus,
     discover_ollama,
     run_full_discovery,
     verify_gemini,
+    verify_groq,
     verify_openai,
 )
 from providers.base_provider import ProviderError
@@ -190,6 +193,7 @@ class DiscoveryWorker(QObject):
 
         gemini = self._previous.gemini
         openai = self._previous.openai
+        groq = self._previous.groq
         ollama = self._previous.ollama
         ollama_models = self._previous.ollama_models
 
@@ -208,15 +212,50 @@ class DiscoveryWorker(QObject):
                 self._settings.openai_api_key,
                 self._settings.openai_model,
             )
+        elif self._mode == "groq":
+            groq = verify_groq(
+                self._settings.groq_api_key,
+                self._settings.groq_model,
+            )
 
         self.finished.emit(
             DiscoverySnapshot(
                 gemini=gemini,
                 openai=openai,
+                groq=groq,
                 ollama=ollama,
                 ollama_models=ollama_models,
             )
         )
+
+
+class ProviderConnectionWorker(QObject):
+    """Runs an async minimal API connection check for a single cloud provider card."""
+
+    result_ready = Signal(str, object)
+
+    def __init__(self, provider_id: str, api_key: str | None, model: str) -> None:
+        super().__init__()
+        self._provider_id = provider_id.strip().lower()
+        self._api_key = api_key
+        self._model = model.strip()
+
+    @Slot()
+    def run(self) -> None:
+        if self._provider_id == "gemini":
+            status = verify_gemini(self._api_key, self._model)
+        elif self._provider_id == "openai":
+            status = verify_openai(self._api_key, self._model)
+        elif self._provider_id == "groq":
+            status = verify_groq(self._api_key, self._model)
+        else:
+            status = ProviderStatus(
+                provider=self._provider_id,
+                status=ConnectionStatus.NOT_CONFIGURED,
+                model=self._model,
+                detail="Provider adapter is future-ready (not yet implemented).",
+            )
+        self.result_ready.emit(self._provider_id, status)
 
 
 class TranscriptionWorker(QObject):

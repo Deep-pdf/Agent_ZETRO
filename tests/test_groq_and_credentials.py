@@ -1,0 +1,263 @@
+"""Tests for OS-backed CredentialManager, GroqProvider, Free Mode, and Cloud Provider GUI."""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import groq
+import httpx2
+import pytest
+from keyring.errors import PasswordDeleteError
+
+from config.settings import Settings
+from core.discovery import ConnectionStatus, verify_groq
+from core.router import AIRouter
+from interface.screens import SettingsScreen
+from interface.theme import ThemeConfig
+from providers.base_provider import ChatMessage, ProviderError
+from providers.groq_provider import GroqProvider
+from security.credential_manager import (
+    CredentialManager,
+    CredentialValidationError,
+    SecureStorageError,
+)
+from security.path_resolver import SmartPathResolver
+from security.permissions import PermissionManager, PermissionMode
+from tasks.executor import TaskExecutor
+from tasks.manager import TaskManager
+from tasks.models import TaskStatus
+from tools.builtin_tools import create_default_registry
+from voice.config import VoiceSettings
+
+
+class _InMemoryKeyring:
+    """Thread-safe mock OS keyring backend (never touches real Windows Vault)."""
+
+    def __init__(self) -> None:
+        self.store: dict[tuple[str, str], str] = {}
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        self.store[(service, username)] = password
+
+    def get_password(self, service: str, username: str) -> str | None:
+        return self.store.get((service, username))
+
+    def delete_password(self, service: str, username: str) -> None:
+        if (service, username) not in self.store:
+            raise PasswordDeleteError("Not found")
+        del self.store[(service, username)]
+
+
+def test_credential_save_retrieve_replace_delete_and_restart_persistence(caplog: pytest.LogCaptureFixture) -> None:
+    """Verify save, retrieve, replace, delete, restart persistence, and zero log leakage."""
+    caplog.set_level(logging.DEBUG)
+    backend = _InMemoryKeyring()
+    cm1 = CredentialManager(backend=backend)
+    secret1 = "gsk_fake_key_first_123456"
+    secret2 = "gsk_fake_key_second_654321"
+
+    cm1.save_credential("groq", secret1)
+    assert cm1.has_credential("groq") is True
+    assert cm1.get_credential("groq", env_fallback="gsk_env_fallback_999999") == secret1
+
+    # Replace credential
+    cm1.save_credential("groq", secret2)
+    assert cm1.get_credential("groq") == secret2
+
+    # Simulated restart: new CredentialManager instance on same OS backend
+    cm2 = CredentialManager(backend=backend)
+    assert cm2.get_credential("groq") == secret2
+
+    # Delete credential
+    assert cm2.delete_credential("groq") is True
+    assert cm2.delete_credential("groq") is False
+    assert cm2.has_credential("groq") is False
+
+    # Ensure no raw secret appeared in logs
+    assert secret1 not in caplog.text
+    assert secret2 not in caplog.text
+
+
+def test_secure_storage_failure_refuses_plaintext_fallback() -> None:
+    """Plaintext or failing backends must raise SecureStorageError and never fall back."""
+
+    class PlaintextKeyring:
+        pass
+
+    cm = CredentialManager(backend=PlaintextKeyring())
+    with pytest.raises(SecureStorageError, match="Refusing"):
+        cm.save_credential("groq", "gsk_fake_key_1234567890")
+
+    with pytest.raises(CredentialValidationError):
+        cm.validate_credential_format("groq", "sk-wrong-prefix-123456")
+
+    with pytest.raises(CredentialValidationError):
+        cm.validate_credential_format("gemini", "your_api_key_here")
+
+
+def test_groq_chat_streaming_tools_and_errors(tmp_path: Path) -> None:
+    """Verify GroqProvider chat, streaming, tool calling, capability gating, and error redaction."""
+    req = httpx2.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    secret = "gsk_fake_secret_token_987654"
+
+    # 1. Normal chat + streaming
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.side_effect = [
+        SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Groq hello!", tool_calls=[]))]
+        ),
+        iter(
+            [
+                SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="Chunk1 "))]),
+                SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="Chunk2"))]),
+            ]
+        ),
+    ]
+    gp = GroqProvider(api_key=secret, model="llama-3.3-70b-versatile", client=mock_client)
+    assert gp.supports_tools() is True
+    assert gp.generate([ChatMessage(role="user", content="Hi")]).content == "Groq hello!"
+    assert "".join(gp.generate_stream([ChatMessage(role="user", content="Hi")])) == "Chunk1 Chunk2"
+
+    # Unsupported model for tool calling
+    gp_whisper = GroqProvider(api_key=secret, model="whisper-large-v3", client=mock_client)
+    assert gp_whisper.supports_tools() is False
+
+    # 2. HTTP 401 & 429 & secret redaction
+    mock_client.chat.completions.create.side_effect = groq.AuthenticationError(
+        f"Invalid API key {secret}",
+        response=httpx2.Response(401, request=req),
+        body=None,
+    )
+    with pytest.raises(ProviderError, match="authentication failed") as exc_auth:
+        gp.generate([ChatMessage(role="user", content="Hi")])
+    assert secret not in str(exc_auth.value)
+
+    mock_client.chat.completions.create.side_effect = groq.RateLimitError(
+        "Quota exceeded",
+        response=httpx2.Response(429, request=req),
+        body=None,
+    )
+    with pytest.raises(ProviderError, match="429"):
+        gp.generate([ChatMessage(role="user", content="Hi")])
+
+    # 3. Groq tool calling via TaskExecutor + universal ToolRegistry + PermissionManager
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    target = ws / "groq_created.txt"
+    tool_client = MagicMock()
+    tool_client.chat.completions.create.side_effect = [
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="",
+                        tool_calls=[
+                            SimpleNamespace(
+                                id="g1",
+                                function=SimpleNamespace(
+                                    name="create_text_file",
+                                    arguments=json.dumps({"path": str(target), "content": "via Groq"}),
+                                ),
+                            )
+                        ],
+                    )
+                )
+            ]
+        ),
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content='{"action": "final_answer", "answer": "Created via Groq."}',
+                        tool_calls=[],
+                    )
+                )
+            ]
+        ),
+    ]
+    gp_tools = GroqProvider(api_key=secret, model="llama-3.3-70b-versatile", client=tool_client)
+    pm = PermissionManager(allowed_dirs=(ws,), mode=PermissionMode.FULL_CONTROL)
+    tm = TaskManager(db_path=tmp_path / "tasks.db")
+    settings = Settings(
+        provider="groq",
+        groq_api_key=secret,
+        groq_model="llama-3.3-70b-versatile",
+        base_dir=tmp_path,
+        allowed_dirs=(ws,),
+    )
+    router = AIRouter(settings, providers={"groq": gp_tools})
+    ex = TaskExecutor(
+        router=router,
+        task_manager=tm,
+        tool_registry=create_default_registry(),
+        permission_manager=pm,
+        path_resolver=SmartPathResolver(pm),
+    )
+    rec, _ = tm.create_task("Create groq_created.txt", source="text", provider="groq", model="llama-3.3-70b-versatile")
+    out = ex.execute(rec.id, rec.original_request)
+    assert out.status == TaskStatus.COMPLETED
+    assert target.read_text(encoding="utf-8") == "via Groq"
+
+
+def test_verify_groq_and_free_mode_routing(tmp_path: Path) -> None:
+    """verify_groq handles connected/auth/quota/network; FREE MODE ONLY blocks paid OpenAI."""
+    req = httpx2.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    ok_client = MagicMock()
+    ok_client.models.list.return_value = SimpleNamespace(
+        data=[SimpleNamespace(id="llama-3.3-70b-versatile"), SimpleNamespace(id="llama-3.1-8b-instant")]
+    )
+    ok_client.chat.completions.create.return_value = MagicMock()
+    st = verify_groq("gsk_valid_key_123456", "llama-3.3-70b-versatile", client=ok_client)
+    assert st.status == ConnectionStatus.CONNECTED
+    assert "llama-3.3-70b-versatile" in st.available_models
+
+    quota_client = MagicMock()
+    quota_client.models.list.side_effect = groq.RateLimitError(
+        "Rate limit", response=httpx2.Response(429, request=req), body=None
+    )
+    assert verify_groq("gsk_valid_key_123456", "llama-3.3-70b-versatile", client=quota_client).status == ConnectionStatus.QUOTA_EXCEEDED
+
+    # FREE MODE ONLY: OpenAI paid model is never ready in AUTO mode
+    settings = Settings(
+        provider="auto",
+        openai_api_key="sk-fake-1234567890",
+        openai_model="gpt-5.5",
+        gemini_api_key="AIzaFakeKey123456789012",
+        gemini_model="gemini-3.5-flash-lite",
+        groq_api_key="gsk_fake_key_1234567890",
+        groq_model="llama-3.3-70b-versatile",
+        ollama_model="qwen3:4b",
+        free_mode_only=True,
+        base_dir=tmp_path,
+        allowed_dirs=(tmp_path,),
+    )
+    router = AIRouter(settings, internet_check_fn=lambda: True)
+    decision = router.resolve_for_query("hello")
+    assert "openai" not in (decision.provider_key, *decision.fallback_order)
+
+
+def test_gui_cloud_provider_cards_clear_and_mask_keys(qapp, tmp_path: Path) -> None:
+    """Entering a key in SettingsScreen saves to OS store, clears input, and never reveals the key."""
+    backend = _InMemoryKeyring()
+    cm = CredentialManager(backend=backend)
+    settings = Settings(base_dir=tmp_path, allowed_dirs=(tmp_path,))
+    screen = SettingsScreen(settings, ThemeConfig(), VoiceSettings(), credential_manager=cm)
+
+    card = screen._provider_cards["groq"]
+    secret = "gsk_gui_test_key_1234567890"
+    card.key_input.setText(secret)
+    card.save_button.click()
+
+    assert card.key_input.text() == ""
+    assert "API KEY SAVED" in card.masked_indicator.text()
+    assert secret not in card.masked_indicator.text()
+    assert secret not in card.status_label.text()
+    assert cm.get_credential("groq") == secret
+
+    card.remove_button.click()
+    assert cm.has_credential("groq") is False
+    assert card.masked_indicator.text() == "NOT CONFIGURED"

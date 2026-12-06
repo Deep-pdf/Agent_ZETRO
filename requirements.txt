@@ -5,6 +5,10 @@ pytest>=8.0.0
 # Phase 2+: AI providers (Ollama uses Python standard library urllib)
 openai>=1.0.0
 google-genai>=1.0.0
+groq>=0.11.0
+
+# Secure OS credential storage
+keyring>=25.0.0
 
 # Phase 3: Native desktop GUI
 PySide6>=6.7.0

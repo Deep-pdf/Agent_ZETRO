@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from typing import Any
 import urllib.error
@@ -11,6 +11,7 @@ import urllib.request
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
+import groq
 import openai
 
 from config.settings import Settings
@@ -21,11 +22,15 @@ class ConnectionStatus:
 
     CONNECTED = "CONNECTED"
     NOT_CONFIGURED = "NOT CONFIGURED"
+    KEY_SAVED = "KEY SAVED"
     DISCONNECTED = "DISCONNECTED"
     AUTHENTICATION_FAILED = "AUTHENTICATION FAILED"
     MODEL_NOT_INSTALLED = "MODEL NOT INSTALLED"
+    MODEL_UNAVAILABLE = "MODEL UNAVAILABLE"
     NO_LOCAL_MODELS = "NO LOCAL MODELS"
     QUOTA_EXCEEDED = "QUOTA EXCEEDED"
+    NETWORK_ERROR = "NETWORK ERROR"
+    SECURE_STORAGE_ERROR = "SECURE STORAGE ERROR"
     CHECKING = "CHECKING"
     ERROR = "ERROR"
 
@@ -59,6 +64,14 @@ class DiscoverySnapshot:
     openai: ProviderStatus
     ollama: ProviderStatus
     ollama_models: tuple[OllamaModelInfo, ...] = ()
+    groq: ProviderStatus = field(
+        default_factory=lambda: ProviderStatus(
+            provider="groq",
+            status=ConnectionStatus.NOT_CONFIGURED,
+            model="",
+            detail="Groq not yet checked.",
+        )
+    )
 
 
 def discover_ollama(
@@ -382,10 +395,118 @@ def verify_openai(
         )
 
 
+def verify_groq(
+    api_key: str | None,
+    model: str,
+    client: Any | None = None,
+    timeout: float = 8.0,
+    probe_generation: bool = True,
+) -> ProviderStatus:
+    """Verify Groq API key, list models, and run a minimal completion check."""
+    cleaned_key = api_key.strip() if api_key else ""
+    cleaned_model = model.strip()
+
+    if not cleaned_key:
+        return ProviderStatus(
+            provider="groq",
+            status=ConnectionStatus.NOT_CONFIGURED,
+            model=cleaned_model,
+            detail="Groq API key is not configured.",
+            available_models=(cleaned_model,) if cleaned_model else (),
+        )
+    if not cleaned_model:
+        return ProviderStatus(
+            provider="groq",
+            status=ConnectionStatus.NOT_CONFIGURED,
+            model="",
+            detail="Groq model is not configured.",
+            available_models=(),
+        )
+
+    try:
+        active_client = (
+            client
+            if client is not None
+            else groq.Groq(api_key=cleaned_key, timeout=timeout, max_retries=0)
+        )
+        models_resp = active_client.models.list()
+        items = getattr(models_resp, "data", None) or []
+        discovered = tuple(
+            sorted(
+                str(getattr(m, "id", "")).strip()
+                for m in items
+                if str(getattr(m, "id", "")).strip()
+                and "whisper" not in str(getattr(m, "id", "")).lower()
+            )
+        )
+        if probe_generation:
+            active_client.chat.completions.create(
+                model=cleaned_model,
+                messages=[{"role": "user", "content": "Reply with OK"}],
+                max_tokens=8,
+            )
+        return ProviderStatus(
+            provider="groq",
+            status=ConnectionStatus.CONNECTED,
+            model=cleaned_model,
+            detail="Groq API verified (minimal request succeeded).",
+            available_models=discovered or (cleaned_model,),
+        )
+    except groq.AuthenticationError:
+        return ProviderStatus(
+            provider="groq",
+            status=ConnectionStatus.AUTHENTICATION_FAILED,
+            model=cleaned_model,
+            detail="Groq authentication failed (invalid API key).",
+            available_models=(cleaned_model,),
+        )
+    except groq.PermissionDeniedError:
+        return ProviderStatus(
+            provider="groq",
+            status=ConnectionStatus.AUTHENTICATION_FAILED,
+            model=cleaned_model,
+            detail="Groq permission denied for this API key.",
+            available_models=(cleaned_model,),
+        )
+    except groq.RateLimitError:
+        return ProviderStatus(
+            provider="groq",
+            status=ConnectionStatus.QUOTA_EXCEEDED,
+            model=cleaned_model,
+            detail="Groq rate limit or quota exceeded.",
+            available_models=(cleaned_model,),
+        )
+    except groq.NotFoundError:
+        return ProviderStatus(
+            provider="groq",
+            status=ConnectionStatus.MODEL_UNAVAILABLE,
+            model=cleaned_model,
+            detail=f"Groq model '{cleaned_model}' is unavailable or not found.",
+            available_models=(cleaned_model,),
+        )
+    except (groq.APIConnectionError, groq.APITimeoutError, TimeoutError, ConnectionError, OSError):
+        return ProviderStatus(
+            provider="groq",
+            status=ConnectionStatus.NETWORK_ERROR,
+            model=cleaned_model,
+            detail="Network error contacting Groq API.",
+            available_models=(cleaned_model,),
+        )
+    except Exception as exc:
+        return ProviderStatus(
+            provider="groq",
+            status=ConnectionStatus.ERROR,
+            model=cleaned_model,
+            detail=f"Groq verification error ({type(exc).__name__}).",
+            available_models=(cleaned_model,),
+        )
+
+
 def run_full_discovery(settings: Settings) -> DiscoverySnapshot:
     """Verify all providers and discover locally installed Ollama models."""
     gemini_status = verify_gemini(settings.gemini_api_key, settings.gemini_model)
     openai_status = verify_openai(settings.openai_api_key, settings.openai_model)
+    groq_status = verify_groq(settings.groq_api_key, settings.groq_model)
     ollama_status, ollama_models = discover_ollama(
         settings.ollama_base_url,
         settings.ollama_model,
@@ -393,6 +514,7 @@ def run_full_discovery(settings: Settings) -> DiscoverySnapshot:
     return DiscoverySnapshot(
         gemini=gemini_status,
         openai=openai_status,
+        groq=groq_status,
         ollama=ollama_status,
         ollama_models=ollama_models,
     )

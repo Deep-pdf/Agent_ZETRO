@@ -34,14 +34,25 @@ def load_user_preferences(
     provider = str(data.get("provider", settings.provider)).strip().lower() or settings.provider
     gemini_model = str(data.get("gemini_model", settings.gemini_model)).strip()
     openai_model = str(data.get("openai_model", settings.openai_model)).strip() or settings.openai_model
+    groq_model = str(data.get("groq_model", settings.groq_model)).strip() or settings.groq_model
     ollama_model = str(data.get("ollama_model", settings.ollama_model)).strip() or settings.ollama_model
+    free_mode_only = bool(data.get("free_mode_only", settings.free_mode_only))
+    raw_disabled = data.get("disabled_providers", list(settings.disabled_providers))
+    disabled_providers = (
+        tuple(str(p).strip().lower() for p in raw_disabled if str(p).strip())
+        if isinstance(raw_disabled, list)
+        else settings.disabled_providers
+    )
 
     return replace(
         settings,
         provider=provider,
         gemini_model=gemini_model,
         openai_model=openai_model,
+        groq_model=groq_model,
         ollama_model=ollama_model,
+        free_mode_only=free_mode_only,
+        disabled_providers=disabled_providers,
     )
 
 
@@ -64,7 +75,10 @@ def save_user_preferences(
             "provider": settings.provider,
             "gemini_model": settings.gemini_model,
             "openai_model": settings.openai_model,
+            "groq_model": settings.groq_model,
             "ollama_model": settings.ollama_model,
+            "free_mode_only": bool(settings.free_mode_only),
+            "disabled_providers": list(settings.disabled_providers),
         }
     )
     prefs_path.parent.mkdir(parents=True, exist_ok=True)

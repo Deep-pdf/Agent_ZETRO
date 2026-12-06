@@ -16,8 +16,16 @@ from core.classifier import RoutingRules, TaskClassifier
 from core.discovery import ConnectionStatus, DiscoverySnapshot
 from providers.base_provider import BaseProvider, ProviderError
 from providers.gemini_provider import GeminiProvider
+from providers.groq_provider import GroqProvider
 from providers.ollama_provider import OllamaProvider
 from providers.openai_provider import OpenAIProvider
+
+# Models verified as zero-cost for ZETRO's FREE MODE ONLY guard.
+# Ollama local models are always free on the user's own hardware.
+FREE_VERIFIED_MODELS: dict[str, frozenset[str]] = {
+    "gemini": frozenset({"gemini-2.5-flash-lite", "gemini-2.5-flash"}),
+    "groq": frozenset({"llama-3.1-8b-instant", "llama-3.3-70b-versatile"}),
+}
 
 PROVIDER_ALIASES: dict[str, str] = {
     "cloud": "openai",
@@ -28,10 +36,13 @@ _UNAVAILABLE_STATUSES: frozenset[str] = frozenset(
     {
         ConnectionStatus.NOT_CONFIGURED,
         ConnectionStatus.DISCONNECTED,
+        ConnectionStatus.NETWORK_ERROR,
         ConnectionStatus.AUTHENTICATION_FAILED,
         ConnectionStatus.MODEL_NOT_INSTALLED,
+        ConnectionStatus.MODEL_UNAVAILABLE,
         ConnectionStatus.NO_LOCAL_MODELS,
         ConnectionStatus.QUOTA_EXCEEDED,
+        ConnectionStatus.SECURE_STORAGE_ERROR,
         ConnectionStatus.ERROR,
     }
 )
@@ -79,6 +90,10 @@ class AIRouter:
                     api_key=settings.openai_api_key,
                     model=settings.openai_model,
                 ),
+                "groq": GroqProvider(
+                    api_key=settings.groq_api_key,
+                    model=settings.groq_model,
+                ),
                 "ollama": OllamaProvider(
                     base_url=settings.ollama_base_url,
                     model=settings.ollama_model,
@@ -115,20 +130,30 @@ class AIRouter:
         self._availability = snapshot
 
     def _is_provider_ready(self, key: str) -> bool:
-        """Return True if the provider is not known to be unavailable."""
+        """Return True if the provider is enabled, allowed in Free Mode, and ready."""
         if key not in self._providers:
             return False
+        if key in self._settings.disabled_providers:
+            return False
+        if self._settings.free_mode_only and key != "ollama":
+            prov_model = self._providers[key].model.strip().lower()
+            allowed_free = FREE_VERIFIED_MODELS.get(key, frozenset())
+            if prov_model not in allowed_free:
+                return False
         if self._availability is None:
             # Without a snapshot, check basic configuration for cloud keys.
             if key == "gemini":
                 return self._settings.has_gemini_key and bool(self._settings.gemini_model.strip())
             if key == "openai":
                 return self._settings.has_openai_key and bool(self._settings.openai_model.strip())
+            if key == "groq":
+                return self._settings.has_groq_key and bool(self._settings.groq_model.strip())
             return True
 
         status_obj = {
             "gemini": self._availability.gemini,
             "openai": self._availability.openai,
+            "groq": self._availability.groq,
             "ollama": self._availability.ollama,
         }.get(key)
         if status_obj is None:
@@ -173,7 +198,7 @@ class AIRouter:
             candidates = [k for k in ("ollama", "gemini", "openai") if k in self._providers]
         else:
             candidates = [preferred]
-            for alt in ("ollama", "gemini", "openai"):
+            for alt in ("ollama", "groq", "gemini", "openai"):
                 if alt in self._providers and alt not in candidates:
                     candidates.append(alt)
 

@@ -35,10 +35,15 @@ from PySide6.QtWidgets import (
 from config.settings import Settings
 from core.brain import ZetroBrain
 from core.capabilities import inspect_provider_capabilities
-from core.discovery import ConnectionStatus, DiscoverySnapshot
+from core.discovery import ConnectionStatus, DiscoverySnapshot, ProviderStatus
 from core.router import AIRouter
 from interface.theme import ThemeConfig
 from memory.manager import MemoryManager
+from security.credential_manager import (
+    CredentialManager,
+    CredentialValidationError,
+    SecureStorageError,
+)
 from security.permissions import PermissionErrorDetail, PermissionManager, PermissionMode
 from voice.audio import AudioError, list_microphones, test_microphone_quality
 from voice.config import VoiceSettings
@@ -830,11 +835,125 @@ class ModulesScreen(QWidget):
         )
 
 
+class CloudProviderCard(QFrame):
+    """Password-masked API key & status card for a single cloud AI provider."""
+
+    save_requested = Signal(str, str)
+    remove_requested = Signal(str)
+    test_requested = Signal(str, str)
+    enabled_toggled = Signal(str, bool)
+
+    def __init__(
+        self,
+        provider_id: str,
+        display_name: str,
+        implemented: bool = True,
+        default_models: tuple[str, ...] = (),
+        default_endpoint: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.provider_id = provider_id
+        self.implemented = implemented
+        self.setObjectName("PipPanel")
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+
+        top_row = QHBoxLayout()
+        self.enabled_checkbox = QCheckBox(display_name)
+        self.enabled_checkbox.setChecked(implemented)
+        self.enabled_checkbox.toggled.connect(
+            lambda checked: self.enabled_toggled.emit(self.provider_id, checked)
+        )
+        top_row.addWidget(self.enabled_checkbox)
+        top_row.addStretch()
+
+        self.masked_indicator = QLabel("NOT CONFIGURED")
+        self.masked_indicator.setObjectName("HeaderSubtitle")
+        top_row.addWidget(self.masked_indicator)
+
+        self.status_label = QLabel(
+            ConnectionStatus.NOT_CONFIGURED if implemented else "FUTURE-READY (NOT IMPLEMENTED)"
+        )
+        self.status_label.setObjectName("StatusWarn")
+        top_row.addWidget(self.status_label)
+        layout.addLayout(top_row)
+
+        key_row = QHBoxLayout()
+        self.key_input = QLineEdit()
+        self.key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key_input.setPlaceholderText("Enter API key (saved only to OS Credential Manager)")
+        key_row.addWidget(self.key_input, stretch=1)
+
+        self.save_button = QPushButton("[ SAVE API KEY ]")
+        self.save_button.clicked.connect(self._emit_save)
+        self.replace_button = QPushButton("[ REPLACE API KEY ]")
+        self.replace_button.clicked.connect(self._emit_save)
+        self.remove_button = QPushButton("[ REMOVE API KEY ]")
+        self.remove_button.setObjectName("DangerButton")
+        self.remove_button.clicked.connect(lambda: self.remove_requested.emit(self.provider_id))
+        key_row.addWidget(self.save_button)
+        key_row.addWidget(self.replace_button)
+        key_row.addWidget(self.remove_button)
+        layout.addLayout(key_row)
+
+        meta_row = QHBoxLayout()
+        meta_row.addWidget(QLabel("MODEL:"))
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        for m in default_models:
+            self.model_combo.addItem(m)
+        meta_row.addWidget(self.model_combo, stretch=1)
+
+        meta_row.addWidget(QLabel("ENDPOINT:"))
+        self.endpoint_input = QLineEdit(default_endpoint)
+        self.endpoint_input.setPlaceholderText("Optional API endpoint")
+        meta_row.addWidget(self.endpoint_input, stretch=1)
+
+        self.test_button = QPushButton("[ TEST CONNECTION ]")
+        if not implemented:
+            self.test_button.setEnabled(False)
+            self.test_button.setToolTip("Adapter not yet implemented.")
+        self.test_button.clicked.connect(
+            lambda: self.test_requested.emit(
+                self.provider_id, self.model_combo.currentText().strip()
+            )
+        )
+        meta_row.addWidget(self.test_button)
+        layout.addLayout(meta_row)
+
+    def _emit_save(self) -> None:
+        raw = self.key_input.text().strip()
+        if raw:
+            self.save_requested.emit(self.provider_id, raw)
+
+    def set_key_saved_state(self, saved: bool, source: str = "none") -> None:
+        self.key_input.clear()
+        if saved:
+            src_note = "OS STORE" if source == "keyring" else ".ENV"
+            self.masked_indicator.setText(f"API KEY SAVED •••••••• ({src_note})")
+            if self.implemented and self.status_label.text() == ConnectionStatus.NOT_CONFIGURED:
+                self.status_label.setText(ConnectionStatus.KEY_SAVED)
+        else:
+            self.masked_indicator.setText("NOT CONFIGURED")
+            if self.implemented:
+                self.status_label.setText(ConnectionStatus.NOT_CONFIGURED)
+
+    def set_connection_status(self, status_text: str, detail: str = "") -> None:
+        self.status_label.setText(status_text)
+        if detail:
+            self.status_label.setToolTip(detail)
+
+
 class SettingsScreen(QWidget):
     """Pip-Boy terminal configuration screen (never exposes API keys)."""
 
     settings_applied = Signal(object, object, object)  # (Settings, ThemeConfig, VoiceSettings)
     permissions_changed = Signal()
+    credential_updated = Signal(str)
+    connection_test_requested = Signal(str, str)
 
     def __init__(
         self,
@@ -842,6 +961,7 @@ class SettingsScreen(QWidget):
         theme: ThemeConfig,
         voice_settings: VoiceSettings | None = None,
         permission_manager: PermissionManager | None = None,
+        credential_manager: CredentialManager | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -849,6 +969,8 @@ class SettingsScreen(QWidget):
         self._theme = theme
         self._voice = voice_settings if voice_settings is not None else VoiceSettings()
         self._permissions = permission_manager
+        self._credentials = credential_manager if credential_manager is not None else CredentialManager()
+        self._provider_cards: dict[str, CloudProviderCard] = {}
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -871,13 +993,17 @@ class SettingsScreen(QWidget):
         form.setSpacing(10)
 
         self.provider_combo = QComboBox()
-        self.provider_combo.addItems(["auto", "gemini", "openai", "ollama"])
+        self.provider_combo.addItems(["auto", "gemini", "openai", "groq", "ollama"])
         alias_map = {"cloud": "openai", "local": "ollama"}
         mode = alias_map.get(self._settings.provider.lower(), self._settings.provider.lower())
         idx = self.provider_combo.findText(mode)
         if idx >= 0:
             self.provider_combo.setCurrentIndex(idx)
         form.addRow("AI PROVIDER:", self.provider_combo)
+
+        self.free_mode_checkbox = QCheckBox("FREE MODE ONLY (block paid models & paid fallbacks)")
+        self.free_mode_checkbox.setChecked(self._settings.free_mode_only)
+        form.addRow("COST GUARD:", self.free_mode_checkbox)
 
         self.gemini_model_input = QLineEdit(self._settings.gemini_model)
         self.gemini_model_input.setPlaceholderText("e.g. gemini-2.5-flash")
@@ -886,13 +1012,41 @@ class SettingsScreen(QWidget):
         self.openai_model_input = QLineEdit(self._settings.openai_model)
         form.addRow("OPENAI MODEL:", self.openai_model_input)
 
+        self.groq_model_input = QLineEdit(self._settings.groq_model)
+        self.groq_model_input.setPlaceholderText("e.g. llama-3.3-70b-versatile")
+        form.addRow("GROQ MODEL:", self.groq_model_input)
+
         self.ollama_model_input = QLineEdit(self._settings.ollama_model)
         form.addRow("OLLAMA MODEL:", self.ollama_model_input)
 
-        gemini_key_state = "CONFIGURED (.ENV)" if self._settings.has_gemini_key else "NOT CONFIGURED"
-        openai_key_state = "CONFIGURED (.ENV)" if self._settings.has_openai_key else "NOT CONFIGURED"
-        form.addRow("GEMINI API KEY:", QLabel(gemini_key_state))
-        form.addRow("OPENAI API KEY:", QLabel(openai_key_state))
+        cloud_header = QLabel("CLOUD AI PROVIDERS // USER-OWNED API KEYS")
+        cloud_header.setObjectName("PanelHeader")
+        form.addRow(cloud_header)
+
+        cloud_defs: tuple[tuple[str, str, bool, tuple[str, ...], str], ...] = (
+            ("gemini", "Gemini", True, ("gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite"), ""),
+            ("openai", "OpenAI", True, ("gpt-4o-mini", "gpt-4.1-mini", "gpt-5.5"), "https://api.openai.com/v1"),
+            ("groq", "Groq", True, ("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen/qwen3-32b"), "https://api.groq.com/openai/v1"),
+            ("openrouter", "OpenRouter (Future-Ready)", False, ("openrouter/auto",), "https://openrouter.ai/api/v1"),
+            ("deepseek", "DeepSeek (Future-Ready)", False, ("deepseek-chat",), "https://api.deepseek.com"),
+            ("glm", "GLM (Future-Ready)", False, ("glm-4",), "https://open.bigmodel.cn/api/paas/v4"),
+            ("cohere", "Cohere (Future-Ready)", False, ("command-r-plus",), "https://api.cohere.com/v2"),
+        )
+        for pid, dname, impl, models, endpoint in cloud_defs:
+            card = CloudProviderCard(
+                provider_id=pid,
+                display_name=dname,
+                implemented=impl,
+                default_models=models,
+                default_endpoint=endpoint,
+            )
+            card.save_requested.connect(self._on_save_provider_key)
+            card.remove_requested.connect(self._on_remove_provider_key)
+            card.test_requested.connect(self._on_test_provider_connection)
+            card.enabled_toggled.connect(self._on_provider_enabled_toggled)
+            self._provider_cards[pid] = card
+            form.addRow(card)
+        self.refresh_cloud_provider_cards()
 
         self.theme_combo = QComboBox()
         self.theme_combo.addItems(["phosphor_green", "amber_crt", "vault_blue"])
@@ -1097,7 +1251,95 @@ class SettingsScreen(QWidget):
             self.provider_combo.setCurrentIndex(idx)
         self.gemini_model_input.setText(settings.gemini_model)
         self.openai_model_input.setText(settings.openai_model)
+        self.groq_model_input.setText(settings.groq_model)
         self.ollama_model_input.setText(settings.ollama_model)
+        self.free_mode_checkbox.setChecked(settings.free_mode_only)
+        self.refresh_cloud_provider_cards()
+
+    def refresh_cloud_provider_cards(self) -> None:
+        """Refresh masked key indicators and model selections without displaying any key."""
+        env_fallbacks = {
+            "gemini": self._settings.gemini_api_key,
+            "openai": self._settings.openai_api_key,
+            "groq": self._settings.groq_api_key,
+        }
+        model_values = {
+            "gemini": self._settings.gemini_model,
+            "openai": self._settings.openai_model,
+            "groq": self._settings.groq_model,
+        }
+        for pid, card in self._provider_cards.items():
+            card.enabled_checkbox.blockSignals(True)
+            card.enabled_checkbox.setChecked(
+                card.implemented and pid not in self._settings.disabled_providers
+            )
+            card.enabled_checkbox.blockSignals(False)
+            if pid in model_values and model_values[pid]:
+                card.model_combo.setCurrentText(model_values[pid])
+            try:
+                src = self._credentials.credential_source(
+                    pid, env_fallback=env_fallbacks.get(pid)
+                )
+                card.set_key_saved_state(src != "none", source=src)
+            except SecureStorageError as exc:
+                card.set_key_saved_state(False, source="none")
+                card.set_connection_status(ConnectionStatus.SECURE_STORAGE_ERROR, str(exc))
+
+    def set_provider_card_status(self, provider_id: str, status: ProviderStatus) -> None:
+        card = self._provider_cards.get(provider_id.lower())
+        if card is None:
+            return
+        card.set_connection_status(status.status, status.detail)
+        if status.available_models:
+            current = card.model_combo.currentText()
+            card.model_combo.clear()
+            card.model_combo.addItems(list(status.available_models))
+            if current:
+                card.model_combo.setCurrentText(current)
+
+    def _on_save_provider_key(self, provider_id: str, api_key: str) -> None:
+        card = self._provider_cards.get(provider_id)
+        try:
+            self._credentials.save_credential(provider_id, api_key)
+            if card is not None:
+                card.set_key_saved_state(True, source="keyring")
+                card.set_connection_status(ConnectionStatus.KEY_SAVED)
+            self.credential_updated.emit(provider_id)
+        except CredentialValidationError as exc:
+            if card is not None:
+                card.key_input.clear()
+            QMessageBox.warning(self, "INVALID API KEY FORMAT", str(exc))
+        except SecureStorageError as exc:
+            if card is not None:
+                card.key_input.clear()
+                card.set_connection_status(ConnectionStatus.SECURE_STORAGE_ERROR, str(exc))
+            QMessageBox.critical(self, "SECURE STORAGE ERROR", str(exc))
+
+    def _on_remove_provider_key(self, provider_id: str) -> None:
+        card = self._provider_cards.get(provider_id)
+        try:
+            self._credentials.delete_credential(provider_id)
+            if card is not None:
+                card.set_key_saved_state(False, source="none")
+            self.credential_updated.emit(provider_id)
+        except SecureStorageError as exc:
+            if card is not None:
+                card.set_connection_status(ConnectionStatus.SECURE_STORAGE_ERROR, str(exc))
+            QMessageBox.critical(self, "SECURE STORAGE ERROR", str(exc))
+
+    def _on_test_provider_connection(self, provider_id: str, model_name: str) -> None:
+        card = self._provider_cards.get(provider_id)
+        if card is not None:
+            card.set_connection_status(ConnectionStatus.CHECKING)
+        self.connection_test_requested.emit(provider_id, model_name)
+
+    def _on_provider_enabled_toggled(self, provider_id: str, enabled: bool) -> None:
+        disabled = set(self._settings.disabled_providers)
+        if enabled:
+            disabled.discard(provider_id)
+        else:
+            disabled.add(provider_id)
+        self._settings = replace(self._settings, disabled_providers=tuple(sorted(disabled)))
 
     def refresh_permissions_ui(self) -> None:
         """Refresh permission mode description, discovered drives, approved directories, and audit log."""
@@ -1215,7 +1457,9 @@ class SettingsScreen(QWidget):
             provider=self.provider_combo.currentText().strip().lower(),
             gemini_model=self.gemini_model_input.text().strip(),
             openai_model=self.openai_model_input.text().strip() or self._settings.openai_model,
+            groq_model=self.groq_model_input.text().strip() or self._settings.groq_model,
             ollama_model=self.ollama_model_input.text().strip() or self._settings.ollama_model,
+            free_mode_only=self.free_mode_checkbox.isChecked(),
         )
         new_theme = ThemeConfig(
             preset=self.theme_combo.currentText(),

@@ -2,6 +2,10 @@
 .env
 .env.*
 !.env.example
+*.key
+*.pem
+secrets/
+credentials/
 
 # Virtual environments
 venv/
@@ -11,6 +15,7 @@ env/
 # Python caches & build artifacts
 __pycache__/
 *.py[cod]
+*.pyc
 *$py.class
 *.egg-info/
 dist/
@@ -20,6 +25,8 @@ build/
 .ruff_cache/
 
 # Logs & local databases
+logs/
+*.log
 logs/*.log
 logs/*.log.*
 *.db

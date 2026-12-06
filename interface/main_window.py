@@ -49,8 +49,15 @@ from interface.screens import (
 )
 from interface.tasks_screen import TasksScreen
 from interface.theme import ThemeConfig, build_stylesheet
-from interface.worker import ChatWorker, DiscoveryWorker, TTSWorker, TranscriptionWorker
+from interface.worker import (
+    ChatWorker,
+    DiscoveryWorker,
+    ProviderConnectionWorker,
+    TTSWorker,
+    TranscriptionWorker,
+)
 from providers.base_provider import ProviderError, ProviderResponse
+from security.credential_manager import CredentialManager, SecureStorageError
 from security.permissions import PermissionManager, PermissionMode
 from tasks.executor import TaskExecutor
 from tasks.manager import TaskManager, is_actionable_task
@@ -251,7 +258,7 @@ class ZetroMainWindow(QMainWindow):
 
         control_layout.addWidget(QLabel("AI PROVIDER:"))
         self.provider_combo = QComboBox()
-        self.provider_combo.addItems(["auto", "gemini", "openai", "ollama"])
+        self.provider_combo.addItems(["auto", "gemini", "openai", "groq", "ollama"])
         self.provider_combo.setMinimumWidth(120)
         self.provider_combo.currentTextChanged.connect(self._on_provider_combo_changed)
         control_layout.addWidget(self.provider_combo)
@@ -308,6 +315,9 @@ class ZetroMainWindow(QMainWindow):
         self.memory_screen.status_message.connect(self._on_status_notice)
         self.settings_screen.settings_applied.connect(self._on_settings_applied)
         self.settings_screen.permissions_changed.connect(self._on_permissions_changed)
+        self.settings_screen.credential_updated.connect(self._on_credential_updated)
+        self.settings_screen.connection_test_requested.connect(self._on_connection_test_requested)
+        self._conn_threads: list[tuple[QThread, ProviderConnectionWorker]] = []
 
         self.stack.addWidget(self.status_screen)    # 0
         self.stack.addWidget(self.terminal_screen)  # 1
@@ -440,6 +450,7 @@ class ZetroMainWindow(QMainWindow):
             self._snapshot = DiscoverySnapshot(
                 gemini=snapshot.gemini,
                 openai=snapshot.openai,
+                groq=snapshot.groq,
                 ollama=updated_ollama,
                 ollama_models=snapshot.ollama_models,
             )
@@ -448,10 +459,13 @@ class ZetroMainWindow(QMainWindow):
         self._populate_provider_and_model_controls()
         self._sync_status_displays()
         self.status_screen.refresh(self._settings, self._snapshot)
+        self.settings_screen.set_provider_card_status("gemini", self._snapshot.gemini)
+        self.settings_screen.set_provider_card_status("openai", self._snapshot.openai)
+        self.settings_screen.set_provider_card_status("groq", self._snapshot.groq)
 
     def _log_status_changes(self, snapshot: DiscoverySnapshot) -> None:
         """Log provider status transitions only when they change (no spam)."""
-        for p_status in (snapshot.gemini, snapshot.openai, snapshot.ollama):
+        for p_status in (snapshot.gemini, snapshot.openai, snapshot.groq, snapshot.ollama):
             prev = self._last_logged_statuses.get(p_status.provider)
             if prev != p_status.status:
                 self._last_logged_statuses[p_status.provider] = p_status.status
@@ -507,6 +521,7 @@ class ZetroMainWindow(QMainWindow):
         return {
             "gemini": self._snapshot.gemini,
             "openai": self._snapshot.openai,
+            "groq": self._snapshot.groq,
             "ollama": self._snapshot.ollama,
         }.get(mode)
 
@@ -545,6 +560,15 @@ class ZetroMainWindow(QMainWindow):
         elif mode == "openai":
             if self._settings.openai_model:
                 self.model_combo.addItem(self._settings.openai_model)
+            self.model_combo.setEnabled(self.model_combo.count() > 0)
+        elif mode == "groq":
+            if self._snapshot is not None and self._snapshot.groq.available_models:
+                self.model_combo.addItems(list(self._snapshot.groq.available_models))
+                m_idx = self.model_combo.findText(self._settings.groq_model)
+                if m_idx >= 0:
+                    self.model_combo.setCurrentIndex(m_idx)
+            elif self._settings.groq_model:
+                self.model_combo.addItem(self._settings.groq_model)
             self.model_combo.setEnabled(self.model_combo.count() > 0)
 
         self.model_combo.blockSignals(False)
@@ -622,6 +646,8 @@ class ZetroMainWindow(QMainWindow):
             self._settings = replace(self._settings, gemini_model=cleaned)
         elif mode == "openai":
             self._settings = replace(self._settings, openai_model=cleaned)
+        elif mode == "groq":
+            self._settings = replace(self._settings, groq_model=cleaned)
 
         self._brain.update_router(AIRouter(self._settings))
         if self._task_executor is not None:
@@ -875,6 +901,84 @@ class ZetroMainWindow(QMainWindow):
         )
         self.footer_center.setText(
             f"STATUS: PERMISSION MODE = {self._permission_manager.mode}"
+        )
+
+    def _on_credential_updated(self, provider_id: str) -> None:
+        """Reload credentials from OS store without logging or exposing any key."""
+        cm = CredentialManager()
+        try:
+            gemini_key = cm.get_credential("gemini", env_fallback=self._settings.gemini_api_key)
+            openai_key = cm.get_credential("openai", env_fallback=self._settings.openai_api_key)
+            groq_key = cm.get_credential("groq", env_fallback=self._settings.groq_api_key)
+            self._settings = replace(
+                self._settings,
+                gemini_api_key=gemini_key,
+                openai_api_key=openai_key,
+                groq_api_key=groq_key,
+            )
+            new_router = AIRouter(self._settings)
+            self._brain.update_router(new_router)
+            if self._task_executor is not None:
+                self._task_executor.update_router(new_router)
+            self.modules_screen.refresh_capabilities(
+                router=self._brain.router,
+                permission_manager=self._permission_manager,
+            )
+            self.footer_center.setText(
+                f"STATUS: UPDATED SECURE CREDENTIAL FOR {provider_id.upper()}"
+            )
+        except SecureStorageError as exc:
+            self.footer_center.setText(f"STATUS: SECURE STORAGE ERROR ({exc})")
+
+    def _on_connection_test_requested(self, provider_id: str, model_name: str) -> None:
+        """Run an async minimal API connection test on a background QThread."""
+        cm = CredentialManager()
+        env_fallbacks = {
+            "gemini": self._settings.gemini_api_key,
+            "openai": self._settings.openai_api_key,
+            "groq": self._settings.groq_api_key,
+        }
+        default_models = {
+            "gemini": self._settings.gemini_model,
+            "openai": self._settings.openai_model,
+            "groq": self._settings.groq_model,
+        }
+        try:
+            api_key = cm.get_credential(provider_id, env_fallback=env_fallbacks.get(provider_id))
+        except SecureStorageError as exc:
+            self.settings_screen.set_provider_card_status(
+                provider_id,
+                ProviderStatus(
+                    provider=provider_id,
+                    status=ConnectionStatus.SECURE_STORAGE_ERROR,
+                    model=model_name,
+                    detail=str(exc),
+                ),
+            )
+            return
+
+        chosen_model = model_name.strip() or default_models.get(provider_id, "")
+        thread = QThread(self)
+        worker = ProviderConnectionWorker(provider_id, api_key, chosen_model)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.result_ready.connect(
+            self._on_connection_test_result,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        worker.result_ready.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        pair = (thread, worker)
+        self._conn_threads.append(pair)
+        thread.finished.connect(lambda: self._conn_threads.remove(pair) if pair in self._conn_threads else None)
+        thread.start()
+
+    @Slot(str, object)
+    def _on_connection_test_result(self, provider_id: str, status: ProviderStatus) -> None:
+        self.settings_screen.set_provider_card_status(provider_id, status)
+        self.footer_center.setText(
+            f"STATUS: {provider_id.upper()} CONNECTION = {status.status}"
         )
 
     @Slot(str)
