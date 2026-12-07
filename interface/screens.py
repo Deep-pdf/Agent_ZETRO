@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import html
+import os
 from pathlib import Path
 import platform
 import sys
@@ -856,6 +857,7 @@ class CloudProviderCard(QFrame):
         super().__init__(parent)
         self.provider_id = provider_id
         self.implemented = implemented
+        self.default_models = default_models
         self.setObjectName("PipPanel")
 
         layout = QVBoxLayout(self)
@@ -886,6 +888,7 @@ class CloudProviderCard(QFrame):
         self.key_input = QLineEdit()
         self.key_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.key_input.setPlaceholderText("Enter API key (saved only to OS Credential Manager)")
+        self.key_input.returnPressed.connect(self._emit_save)
         key_row.addWidget(self.key_input, stretch=1)
 
         self.save_button = QPushButton("[ SAVE API KEY ]")
@@ -929,23 +932,48 @@ class CloudProviderCard(QFrame):
         raw = self.key_input.text().strip()
         if raw:
             self.save_requested.emit(self.provider_id, raw)
+        else:
+            self.key_input.setPlaceholderText("Paste your API key here first, then save")
+            self.key_input.setFocus()
 
-    def set_key_saved_state(self, saved: bool, source: str = "none") -> None:
-        self.key_input.clear()
+    def set_key_saved_state(
+        self,
+        saved: bool,
+        source: str = "none",
+        clear_input: bool = True,
+    ) -> None:
+        if clear_input:
+            self.key_input.clear()
         if saved:
             src_note = "OS STORE" if source == "keyring" else ".ENV"
             self.masked_indicator.setText(f"API KEY SAVED •••••••• ({src_note})")
             if self.implemented and self.status_label.text() == ConnectionStatus.NOT_CONFIGURED:
-                self.status_label.setText(ConnectionStatus.KEY_SAVED)
+                self.set_connection_status(ConnectionStatus.KEY_SAVED)
         else:
             self.masked_indicator.setText("NOT CONFIGURED")
             if self.implemented:
-                self.status_label.setText(ConnectionStatus.NOT_CONFIGURED)
+                self.set_connection_status(ConnectionStatus.NOT_CONFIGURED)
 
     def set_connection_status(self, status_text: str, detail: str = "") -> None:
         self.status_label.setText(status_text)
         if detail:
             self.status_label.setToolTip(detail)
+        if status_text == ConnectionStatus.CONNECTED:
+            obj_name = "StatusOk"
+        elif status_text in (
+            ConnectionStatus.CHECKING,
+            ConnectionStatus.NOT_CONFIGURED,
+            ConnectionStatus.KEY_SAVED,
+            ConnectionStatus.MODEL_NOT_INSTALLED,
+            ConnectionStatus.NO_LOCAL_MODELS,
+        ) or not self.implemented:
+            obj_name = "StatusWarn"
+        else:
+            obj_name = "StatusErr"
+        if self.status_label.objectName() != obj_name:
+            self.status_label.setObjectName(obj_name)
+            self.status_label.style().unpolish(self.status_label)
+            self.status_label.style().polish(self.status_label)
 
 
 class SettingsScreen(QWidget):
@@ -1028,7 +1056,7 @@ class SettingsScreen(QWidget):
         form.addRow(cloud_header)
 
         cloud_defs: tuple[tuple[str, str, bool, tuple[str, ...], str], ...] = (
-            ("gemini", "Gemini", True, ("gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite"), ""),
+            ("gemini", "Gemini", True, ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash-lite"), ""),
             ("openai", "OpenAI", True, ("gpt-4o-mini", "gpt-4.1-mini", "gpt-5.5"), "https://api.openai.com/v1"),
             ("groq", "Groq", True, ("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen/qwen3-32b"), "https://api.groq.com/openai/v1"),
             ("openrouter", "OpenRouter (Future-Ready)", False, ("openrouter/auto",), "https://openrouter.ai/api/v1"),
@@ -1284,7 +1312,25 @@ class SettingsScreen(QWidget):
         root.addLayout(btn_bar)
         self.refresh_config_info()
 
-    def sync_from_settings(self, settings: Settings) -> None:
+    def sync_credentials_only(
+        self,
+        settings: Settings,
+        preserve_unsaved_keys: bool = True,
+    ) -> None:
+        """Sync API key fields and card indicators without overwriting unsaved form edits."""
+        self._settings = replace(
+            self._settings,
+            gemini_api_key=settings.gemini_api_key,
+            openai_api_key=settings.openai_api_key,
+            groq_api_key=settings.groq_api_key,
+        )
+        self.refresh_cloud_provider_cards(clear_inputs=not preserve_unsaved_keys)
+
+    def sync_from_settings(
+        self,
+        settings: Settings,
+        preserve_unsaved_keys: bool = False,
+    ) -> None:
         """Update form fields when provider or model changes from the main bar."""
         self._settings = settings
         alias_map = {"cloud": "openai", "local": "ollama"}
@@ -1297,7 +1343,7 @@ class SettingsScreen(QWidget):
         self.groq_model_input.setText(settings.groq_model)
         self.ollama_model_input.setText(settings.ollama_model)
         self.free_mode_checkbox.setChecked(settings.free_mode_only)
-        self.refresh_cloud_provider_cards()
+        self.refresh_cloud_provider_cards(clear_inputs=not preserve_unsaved_keys)
         self.refresh_config_info()
 
     def refresh_config_info(self) -> None:
@@ -1396,7 +1442,7 @@ class SettingsScreen(QWidget):
         self.sync_from_settings(self._config_manager.to_settings())
         self.config_reloaded.emit()
 
-    def refresh_cloud_provider_cards(self) -> None:
+    def refresh_cloud_provider_cards(self, clear_inputs: bool = False) -> None:
         """Refresh masked key indicators and model selections without displaying any key."""
         env_fallbacks = {
             "gemini": self._settings.gemini_api_key,
@@ -1415,15 +1461,22 @@ class SettingsScreen(QWidget):
             )
             card.enabled_checkbox.blockSignals(False)
             if pid in model_values and model_values[pid]:
+                card.model_combo.blockSignals(True)
                 card.model_combo.setCurrentText(model_values[pid])
+                card.model_combo.blockSignals(False)
             try:
                 src = self._credentials.credential_source(
                     pid, env_fallback=env_fallbacks.get(pid)
                 )
-                card.set_key_saved_state(src != "none", source=src)
+                card.set_key_saved_state(src != "none", source=src, clear_input=clear_inputs)
             except SecureStorageError as exc:
-                card.set_key_saved_state(False, source="none")
+                card.set_key_saved_state(False, source="none", clear_input=clear_inputs)
                 card.set_connection_status(ConnectionStatus.SECURE_STORAGE_ERROR, str(exc))
+
+    def pending_api_key(self, provider_id: str) -> str:
+        """Return unsaved text currently typed into a provider card's API key field."""
+        card = self._provider_cards.get(provider_id.lower())
+        return card.key_input.text().strip() if card is not None else ""
 
     def set_provider_card_status(self, provider_id: str, status: ProviderStatus) -> None:
         card = self._provider_cards.get(provider_id.lower())
@@ -1432,35 +1485,70 @@ class SettingsScreen(QWidget):
         card.set_connection_status(status.status, status.detail)
         if status.available_models:
             current = card.model_combo.currentText()
+            merged: list[str] = []
+            for m in (*status.available_models, *card.default_models):
+                if m and m not in merged:
+                    merged.append(m)
+            card.model_combo.blockSignals(True)
             card.model_combo.clear()
-            card.model_combo.addItems(list(status.available_models))
+            card.model_combo.addItems(merged)
             if current:
                 card.model_combo.setCurrentText(current)
+            card.model_combo.blockSignals(False)
 
-    def _on_save_provider_key(self, provider_id: str, api_key: str) -> None:
+    def _update_settings_key(self, provider_id: str, api_key: str | None) -> None:
+        if provider_id == "gemini":
+            self._settings = replace(self._settings, gemini_api_key=api_key)
+        elif provider_id == "openai":
+            self._settings = replace(self._settings, openai_api_key=api_key)
+        elif provider_id == "groq":
+            self._settings = replace(self._settings, groq_api_key=api_key)
+
+    def _save_card_key(self, provider_id: str, api_key: str) -> bool:
         card = self._provider_cards.get(provider_id)
         try:
             self._credentials.save_credential(provider_id, api_key)
+            saved_key = self._credentials.get_credential(provider_id)
+            self._update_settings_key(provider_id, saved_key)
             if card is not None:
-                card.set_key_saved_state(True, source="keyring")
+                card.set_key_saved_state(True, source="keyring", clear_input=True)
                 card.set_connection_status(ConnectionStatus.KEY_SAVED)
             self.credential_updated.emit(provider_id)
+            return True
         except CredentialValidationError as exc:
             if card is not None:
-                card.key_input.clear()
+                card.key_input.setFocus()
+                card.set_connection_status(ConnectionStatus.ERROR, str(exc))
             QMessageBox.warning(self, "INVALID API KEY FORMAT", str(exc))
+            return False
         except SecureStorageError as exc:
             if card is not None:
                 card.key_input.clear()
                 card.set_connection_status(ConnectionStatus.SECURE_STORAGE_ERROR, str(exc))
             QMessageBox.critical(self, "SECURE STORAGE ERROR", str(exc))
+            return False
+
+    def _on_save_provider_key(self, provider_id: str, api_key: str) -> None:
+        self._save_card_key(provider_id, api_key)
 
     def _on_remove_provider_key(self, provider_id: str) -> None:
         card = self._provider_cards.get(provider_id)
+        env_var_map = {
+            "gemini": "GEMINI_API_KEY",
+            "openai": "OPENAI_API_KEY",
+            "groq": "GROQ_API_KEY",
+        }
+        env_var = env_var_map.get(provider_id)
+        env_val = (os.getenv(env_var) or None) if env_var else None
         try:
             self._credentials.delete_credential(provider_id)
+            self._update_settings_key(provider_id, env_val)
             if card is not None:
-                card.set_key_saved_state(False, source="none")
+                card.set_key_saved_state(
+                    bool(env_val),
+                    source="env" if env_val else "none",
+                    clear_input=True,
+                )
             self.credential_updated.emit(provider_id)
         except SecureStorageError as exc:
             if card is not None:
@@ -1470,6 +1558,10 @@ class SettingsScreen(QWidget):
     def _on_test_provider_connection(self, provider_id: str, model_name: str) -> None:
         card = self._provider_cards.get(provider_id)
         if card is not None:
+            pending_key = card.key_input.text().strip()
+            if pending_key:
+                if not self._save_card_key(provider_id, pending_key):
+                    return
             card.set_connection_status(ConnectionStatus.CHECKING)
         self.connection_test_requested.emit(provider_id, model_name)
 
@@ -1592,10 +1684,23 @@ class SettingsScreen(QWidget):
             self.mic_test_label.setText(str(exc))
 
     def _on_apply(self) -> None:
+        # Save any API keys typed directly into provider cards before applying settings.
+        for pid, card in self._provider_cards.items():
+            raw_key = card.key_input.text().strip()
+            if raw_key:
+                if not self._save_card_key(pid, raw_key):
+                    return
+
+        gemini_card = self._provider_cards.get("gemini")
+        gemini_model = (
+            self.gemini_model_input.text().strip()
+            or (gemini_card.model_combo.currentText().strip() if gemini_card is not None else "")
+            or self._settings.gemini_model
+        )
         new_settings = replace(
             self._settings,
             provider=self.provider_combo.currentText().strip().lower(),
-            gemini_model=self.gemini_model_input.text().strip(),
+            gemini_model=gemini_model,
             openai_model=self.openai_model_input.text().strip() or self._settings.openai_model,
             groq_model=self.groq_model_input.text().strip() or self._settings.groq_model,
             ollama_model=self.ollama_model_input.text().strip() or self._settings.ollama_model,

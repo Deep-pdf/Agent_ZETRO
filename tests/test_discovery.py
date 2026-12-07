@@ -130,6 +130,20 @@ def test_gemini_verification_statuses() -> None:
     )
     assert verify_gemini("bad-key", "gemini-2.5-flash", client=auth_client).status == ConnectionStatus.AUTHENTICATION_FAILED
 
+    # Invalid key reported as HTTP 400 (API_KEY_INVALID)
+    bad_req_auth = MagicMock()
+    bad_req_auth.models.get.side_effect = genai_errors.APIError(
+        400, {"error": {"message": "API key not valid. Please pass a valid API key."}}, None
+    )
+    assert verify_gemini("bad-key", "gemini-2.5-flash", client=bad_req_auth).status == ConnectionStatus.AUTHENTICATION_FAILED
+
+    # Probe generation option works when called by health check
+    probe_client = MagicMock()
+    probe_client.models.get.return_value = MagicMock()
+    probe_client.models.generate_content.return_value = MagicMock()
+    assert verify_gemini("valid-key", "gemini-2.5-flash", client=probe_client, probe_generation=True).status == ConnectionStatus.CONNECTED
+    assert probe_client.models.generate_content.call_count == 1
+
     # Quota exceeded (429)
     quota_client = MagicMock()
     quota_client.models.get.side_effect = genai_errors.APIError(

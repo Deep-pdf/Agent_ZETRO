@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime
 import json
 import logging
+import os
 import threading
 import time
 
@@ -107,6 +108,7 @@ class ZetroMainWindow(QMainWindow):
         recorder: AudioRecorder | None = None,
         auto_discover: bool = True,
         poll_interval_ms: int = 20000,
+        credential_manager: CredentialManager | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -156,6 +158,9 @@ class ZetroMainWindow(QMainWindow):
         self._logger = logging.getLogger("zetro.gui")
         self._snapshot: DiscoverySnapshot | None = None
         self._last_logged_statuses: dict[str, str] = {}
+        self._credentials = credential_manager if credential_manager is not None else CredentialManager()
+        self._closing = False
+        self._pending_discovery_mode: str | None = None
 
         self._thread: QThread | None = None
         self._worker: ChatWorker | None = None
@@ -297,6 +302,7 @@ class ZetroMainWindow(QMainWindow):
             self._theme,
             self._voice,
             permission_manager=self._permission_manager,
+            credential_manager=self._credentials,
             config_manager=self._config_manager,
         )
 
@@ -409,7 +415,13 @@ class ZetroMainWindow(QMainWindow):
 
     def start_discovery(self, mode: str = "all") -> None:
         """Launch background provider verification / Ollama discovery if idle."""
+        if self._closing:
+            return
         if self._discovery_thread is not None:
+            if self._pending_discovery_mode is None or self._pending_discovery_mode == mode:
+                self._pending_discovery_mode = mode
+            else:
+                self._pending_discovery_mode = "all"
             return
 
         if mode == "all":
@@ -491,6 +503,32 @@ class ZetroMainWindow(QMainWindow):
         if self._discovery_thread is not None:
             self._discovery_thread.deleteLater()
             self._discovery_thread = None
+        pending = self._pending_discovery_mode
+        self._pending_discovery_mode = None
+        if pending is not None and not self._closing:
+            self.start_discovery(mode=pending)
+
+    def _update_snapshot_provider(self, provider_id: str, status: ProviderStatus) -> None:
+        pid = provider_id.lower()
+        if pid not in ("gemini", "openai", "groq", "ollama"):
+            return
+        if self._snapshot is None:
+            base = DiscoverySnapshot(
+                gemini=ProviderStatus("gemini", ConnectionStatus.NOT_CONFIGURED, self._settings.gemini_model, ""),
+                openai=ProviderStatus("openai", ConnectionStatus.NOT_CONFIGURED, self._settings.openai_model, ""),
+                groq=ProviderStatus("groq", ConnectionStatus.NOT_CONFIGURED, self._settings.groq_model, ""),
+                ollama=ProviderStatus("ollama", ConnectionStatus.CHECKING, self._settings.ollama_model, ""),
+            )
+        else:
+            base = self._snapshot
+        self._snapshot = DiscoverySnapshot(
+            gemini=status if pid == "gemini" else base.gemini,
+            openai=status if pid == "openai" else base.openai,
+            groq=status if pid == "groq" else base.groq,
+            ollama=status if pid == "ollama" else base.ollama,
+            ollama_models=base.ollama_models,
+        )
+        self._brain.update_availability(self._snapshot)
 
     def _active_provider_status(self) -> ProviderStatus | None:
         if self._snapshot is None:
@@ -934,11 +972,27 @@ class ZetroMainWindow(QMainWindow):
 
     def _on_credential_updated(self, provider_id: str) -> None:
         """Reload credentials from OS store without logging or exposing any key."""
-        cm = CredentialManager()
+        cm = self._credentials
+        pid = provider_id.strip().lower()
         try:
-            gemini_key = cm.get_credential("gemini", env_fallback=self._settings.gemini_api_key)
-            openai_key = cm.get_credential("openai", env_fallback=self._settings.openai_api_key)
-            groq_key = cm.get_credential("groq", env_fallback=self._settings.groq_api_key)
+            gemini_fb = (
+                (os.getenv("GEMINI_API_KEY") or None)
+                if pid == "gemini"
+                else (self._settings.gemini_api_key or os.getenv("GEMINI_API_KEY") or None)
+            )
+            openai_fb = (
+                (os.getenv("OPENAI_API_KEY") or None)
+                if pid == "openai"
+                else (self._settings.openai_api_key or os.getenv("OPENAI_API_KEY") or None)
+            )
+            groq_fb = (
+                (os.getenv("GROQ_API_KEY") or None)
+                if pid == "groq"
+                else (self._settings.groq_api_key or os.getenv("GROQ_API_KEY") or None)
+            )
+            gemini_key = cm.get_credential("gemini", env_fallback=gemini_fb)
+            openai_key = cm.get_credential("openai", env_fallback=openai_fb)
+            groq_key = cm.get_credential("groq", env_fallback=groq_fb)
             self._settings = replace(
                 self._settings,
                 gemini_api_key=gemini_key,
@@ -949,6 +1003,36 @@ class ZetroMainWindow(QMainWindow):
             self._brain.update_router(new_router)
             if self._task_executor is not None:
                 self._task_executor.update_router(new_router)
+            self.settings_screen.sync_credentials_only(
+                self._settings,
+                preserve_unsaved_keys=True,
+            )
+            if pid in ("gemini", "openai", "groq"):
+                has_key = {
+                    "gemini": bool(gemini_key),
+                    "openai": bool(openai_key),
+                    "groq": bool(groq_key),
+                }[pid]
+                model_name = {
+                    "gemini": self._settings.gemini_model,
+                    "openai": self._settings.openai_model,
+                    "groq": self._settings.groq_model,
+                }[pid]
+                self._update_snapshot_provider(
+                    pid,
+                    ProviderStatus(
+                        provider=pid,
+                        status=ConnectionStatus.KEY_SAVED if has_key else ConnectionStatus.NOT_CONFIGURED,
+                        model=model_name,
+                        detail="API key saved; verifying connection..." if has_key else f"{pid.upper()} API key is not configured.",
+                    ),
+                )
+            elif self._snapshot is not None:
+                self._brain.update_availability(self._snapshot)
+
+            self._populate_provider_and_model_controls()
+            self._sync_status_displays()
+            self.status_screen.refresh(self._settings, self._snapshot)
             self.modules_screen.refresh_capabilities(
                 router=self._brain.router,
                 permission_manager=self._permission_manager,
@@ -956,39 +1040,44 @@ class ZetroMainWindow(QMainWindow):
             self.footer_center.setText(
                 f"STATUS: UPDATED SECURE CREDENTIAL FOR {provider_id.upper()}"
             )
+            if pid in ("gemini", "openai", "groq"):
+                self.start_discovery(mode=pid)
         except SecureStorageError as exc:
             self.footer_center.setText(f"STATUS: SECURE STORAGE ERROR ({exc})")
 
     def _on_connection_test_requested(self, provider_id: str, model_name: str) -> None:
         """Run an async minimal API connection test on a background QThread."""
-        cm = CredentialManager()
+        cm = self._credentials
+        pid = provider_id.strip().lower()
         env_fallbacks = {
-            "gemini": self._settings.gemini_api_key,
-            "openai": self._settings.openai_api_key,
-            "groq": self._settings.groq_api_key,
+            "gemini": os.getenv("GEMINI_API_KEY") or None,
+            "openai": os.getenv("OPENAI_API_KEY") or None,
+            "groq": os.getenv("GROQ_API_KEY") or None,
         }
         default_models = {
             "gemini": self._settings.gemini_model,
             "openai": self._settings.openai_model,
             "groq": self._settings.groq_model,
         }
-        try:
-            api_key = cm.get_credential(provider_id, env_fallback=env_fallbacks.get(provider_id))
-        except SecureStorageError as exc:
-            self.settings_screen.set_provider_card_status(
-                provider_id,
-                ProviderStatus(
-                    provider=provider_id,
-                    status=ConnectionStatus.SECURE_STORAGE_ERROR,
-                    model=model_name,
-                    detail=str(exc),
-                ),
-            )
-            return
+        api_key = self.settings_screen.pending_api_key(pid) or None
+        if api_key is None:
+            try:
+                api_key = cm.get_credential(pid, env_fallback=env_fallbacks.get(pid))
+            except SecureStorageError as exc:
+                self.settings_screen.set_provider_card_status(
+                    pid,
+                    ProviderStatus(
+                        provider=pid,
+                        status=ConnectionStatus.SECURE_STORAGE_ERROR,
+                        model=model_name,
+                        detail=str(exc),
+                    ),
+                )
+                return
 
-        chosen_model = model_name.strip() or default_models.get(provider_id, "")
+        chosen_model = model_name.strip() or default_models.get(pid, "")
         thread = QThread(self)
-        worker = ProviderConnectionWorker(provider_id, api_key, chosen_model)
+        worker = ProviderConnectionWorker(pid, api_key, chosen_model)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.result_ready.connect(
@@ -1008,6 +1097,10 @@ class ZetroMainWindow(QMainWindow):
         self.settings_screen.set_provider_card_status(provider_id, status)
         if self._config_manager is not None:
             self._config_manager.set_provider_status(provider_id, status.status)
+        self._update_snapshot_provider(provider_id, status)
+        self._populate_provider_and_model_controls()
+        self._sync_status_displays()
+        self.status_screen.refresh(self._settings, self._snapshot)
         self.footer_center.setText(
             f"STATUS: {provider_id.upper()} CONNECTION = {status.status}"
         )
@@ -1519,6 +1612,8 @@ class ZetroMainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Ensure background worker threads, audio streams, and timers stop cleanly."""
+        self._closing = True
+        self._pending_discovery_mode = None
         if self._config_manager is not None:
             try:
                 self._config_manager.save_ui_geometry(self.width(), self.height())
@@ -1541,6 +1636,7 @@ class ZetroMainWindow(QMainWindow):
             self._discovery_thread,
             self._stt_thread,
             self._tts_thread,
+            *(t for t, _ in list(self._conn_threads)),
         ):
             if thread is not None and thread.isRunning():
                 thread.quit()

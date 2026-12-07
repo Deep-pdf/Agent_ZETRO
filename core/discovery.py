@@ -209,6 +209,7 @@ def verify_gemini(
     api_key: str | None,
     model: str,
     client: Any | None = None,
+    probe_generation: bool = False,
 ) -> ProviderStatus:
     """Verify Gemini API key and model reachability with a lightweight metadata call."""
     cleaned_key = api_key.strip() if api_key else ""
@@ -243,6 +244,12 @@ def verify_gemini(
             )
         )
         active_client.models.get(model=cleaned_model)
+        if probe_generation:
+            active_client.models.generate_content(
+                model=cleaned_model,
+                contents="Reply with OK",
+                config=genai_types.GenerateContentConfig(max_output_tokens=16),
+            )
         return ProviderStatus(
             provider="gemini",
             status=ConnectionStatus.CONNECTED,
@@ -252,9 +259,14 @@ def verify_gemini(
         )
     except genai_errors.APIError as exc:
         code = getattr(exc, "code", None)
-        if code in (401, 403):
+        raw_msg = str(getattr(exc, "message", None) or str(exc) or "").strip()
+        low_msg = raw_msg.lower()
+        if code in (401, 403) or "api_key" in low_msg or "api key" in low_msg:
             status = ConnectionStatus.AUTHENTICATION_FAILED
-            detail = f"Gemini authentication failed (HTTP {code})."
+            detail = f"Gemini authentication failed (HTTP {code or 401})."
+        elif code == 404:
+            status = ConnectionStatus.MODEL_UNAVAILABLE
+            detail = f"Gemini model '{cleaned_model}' is unavailable or not found (HTTP 404)."
         elif code == 429:
             status = ConnectionStatus.QUOTA_EXCEEDED
             detail = "Gemini quota or rate limit exceeded (HTTP 429)."

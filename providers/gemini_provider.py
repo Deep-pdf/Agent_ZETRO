@@ -68,11 +68,11 @@ class GeminiProvider(BaseProvider):
         """
         if not self._api_key:
             raise ProviderError(
-                "Gemini API key is missing. Set GEMINI_API_KEY in your .env file."
+                "Gemini API key is missing. Save your Gemini key in Settings -> Cloud AI Providers (or set GEMINI_API_KEY in .env)."
             )
         if not self._model:
             raise ProviderError(
-                "Gemini model is not configured. Set GEMINI_MODEL in your .env file."
+                "Gemini model is not configured. Select a Gemini model in Settings (or set GEMINI_MODEL in .env)."
             )
         if self._client is None:
             self._client = genai.Client(

@@ -261,3 +261,109 @@ def test_gui_cloud_provider_cards_clear_and_mask_keys(qapp, tmp_path: Path) -> N
     card.remove_button.click()
     assert cm.has_credential("groq") is False
     assert card.masked_indicator.text() == "NOT CONFIGURED"
+
+
+def test_gui_direct_api_keys_apply_save_test_and_remove_sync(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Entering Gemini/OpenAI/Groq keys directly in Settings GUI works across Apply, Save, Test, and Remove."""
+    from unittest.mock import patch
+    from config.config_manager import ConfigManager
+    from core.brain import ZetroBrain
+    from core.discovery import DiscoverySnapshot, OllamaModelInfo, ProviderStatus
+    from interface.main_window import ZetroMainWindow
+    from memory.manager import MemoryManager
+
+    for var in ("GEMINI_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+    backend = _InMemoryKeyring()
+    cm = CredentialManager(backend=backend)
+    cfg = ConfigManager(
+        config_path=tmp_path / "ZETRO" / "config.json",
+        legacy_prefs_path=tmp_path / "missing_legacy.json",
+        credential_manager=cm,
+        use_keyring=True,
+    )
+    settings = cfg.to_settings()
+    brain = ZetroBrain(AIRouter(settings), memory_manager=MemoryManager(db_path=tmp_path / "m.sqlite3"))
+
+    fake_snapshot = DiscoverySnapshot(
+        gemini=ProviderStatus("gemini", ConnectionStatus.CONNECTED, "gemini-2.5-flash", "OK", ("gemini-2.5-flash",)),
+        openai=ProviderStatus("openai", ConnectionStatus.CONNECTED, "gpt-4o-mini", "OK", ("gpt-4o-mini",)),
+        groq=ProviderStatus("groq", ConnectionStatus.CONNECTED, "llama-3.3-70b-versatile", "OK", ("llama-3.3-70b-versatile",)),
+        ollama=ProviderStatus("ollama", ConnectionStatus.DISCONNECTED, "llama3.2", "Offline"),
+        ollama_models=(),
+    )
+
+    with (
+        patch("interface.worker.run_full_discovery", return_value=fake_snapshot),
+        patch("interface.worker.verify_gemini", return_value=fake_snapshot.gemini),
+        patch("interface.worker.verify_openai", return_value=fake_snapshot.openai),
+        patch("interface.worker.verify_groq", return_value=fake_snapshot.groq),
+    ):
+        win = ZetroMainWindow(
+            settings=settings,
+            brain=brain,
+            theme=ThemeConfig(typing_animation_enabled=False),
+            config_manager=cfg,
+            credential_manager=cm,
+            auto_discover=False,
+        )
+
+        # 1. Type Gemini + OpenAI keys directly in cards and click [ APPLY CONFIGURATION ] without clicking [ SAVE API KEY ]
+        gem_key = "AIzaFakeDirectApplyKey123456"
+        oai_key = "sk-FakeDirectApplyKey123456"
+        win.settings_screen.provider_combo.setCurrentText("gemini")
+        win.settings_screen._provider_cards["gemini"].key_input.setText(gem_key)
+        win.settings_screen._provider_cards["openai"].key_input.setText(oai_key)
+        win.settings_screen._on_apply()
+
+        assert cm.get_credential("gemini") == gem_key
+        assert cm.get_credential("openai") == oai_key
+        assert win._brain.active_provider_name == "gemini"
+        assert win._settings.gemini_api_key == gem_key
+        assert win._settings.openai_api_key == oai_key
+        assert win._brain.router.get_provider("gemini")._api_key == gem_key
+        assert win._brain.router.get_provider("openai")._api_key == oai_key
+        assert win.settings_screen._provider_cards["gemini"].key_input.text() == ""
+
+        # 2. Save Groq key via [ SAVE API KEY ], then click [ APPLY CONFIGURATION ] -> key must NOT be wiped
+        groq_key = "gsk_FakeDirectSaveKey123456"
+        groq_card = win.settings_screen._provider_cards["groq"]
+        groq_card.key_input.setText(groq_key)
+        groq_card.save_button.click()
+        assert win._settings.groq_api_key == groq_key
+        assert win.settings_screen._settings.groq_api_key == groq_key
+
+        win.settings_screen._on_apply()
+        assert win._settings.groq_api_key == groq_key
+        assert win._brain.router.get_provider("groq")._api_key == groq_key
+
+        # 3. Type a new Gemini key and click [ TEST CONNECTION ] directly -> saves key & updates status
+        gem_key_2 = "AIzaFakeDirectTestKey654321"
+        gem_card = win.settings_screen._provider_cards["gemini"]
+        gem_card.key_input.setText(gem_key_2)
+        gem_card.test_button.click()
+        assert cm.get_credential("gemini") == gem_key_2
+        assert win._settings.gemini_api_key == gem_key_2
+        # Wait briefly for connection & discovery worker threads to deliver results
+        import time
+        for _ in range(100):
+            qapp.processEvents()
+            if (
+                not win._conn_threads
+                and win._discovery_thread is None
+                and gem_card.status_label.text() == ConnectionStatus.CONNECTED
+            ):
+                break
+            time.sleep(0.02)
+        assert gem_card.status_label.text() == ConnectionStatus.CONNECTED
+        assert win.provider_status_label.text() == ConnectionStatus.CONNECTED
+
+        # 4. Removing Gemini key clears it from both keyring and live runtime Settings/Router
+        gem_card.remove_button.click()
+        assert cm.has_credential("gemini") is False
+        assert win._settings.gemini_api_key is None
+        assert win._brain.router.get_provider("gemini")._api_key == ""
+        win.close()
