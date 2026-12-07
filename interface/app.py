@@ -42,10 +42,23 @@ def launch_gui(
     app.setStyleSheet(build_stylesheet(theme))
 
     report = run_health_check(active_settings)
-    if not report.is_healthy:
+    fatal_checks = [
+        item
+        for item in report.checks
+        if not item.passed
+        and item.name in {"Python Version", "Project Directories", "Configuration Validation"}
+    ]
+    if fatal_checks:
         logger.error("Health check failed before GUI launch.")
         QMessageBox.critical(None, "ZETRO STARTUP FAULT", report.format_report())
         return 1
+
+    provider_warnings = [item for item in report.checks if not item.passed]
+    if provider_warnings:
+        logger.warning(
+            "Starting GUI with unconfigured active provider: %s",
+            "; ".join(f"{item.name}: {item.message}" for item in provider_warnings),
+        )
 
     memory_manager: MemoryManager | None = None
     try:
@@ -100,6 +113,13 @@ def launch_gui(
         config_manager=cm,
     )
     window.resize(win_w, win_h)
+    if provider_warnings:
+        for item in provider_warnings:
+            window.terminal_screen.append_system_message(
+                f"{item.name}: {item.message}. Enter and save your API key in Settings -> Cloud AI Providers.",
+                is_error=False,
+            )
+        window.switch_tab(5)  # Open [ SETTINGS ] so user can enter API key directly
     window.show()
     logger.info(
         "Started ZETRO GUI (provider=%s, model=%s, config=%s)",

@@ -98,6 +98,9 @@ def test_secure_storage_failure_refuses_plaintext_fallback() -> None:
     with pytest.raises(CredentialValidationError):
         cm.validate_credential_format("gemini", "your_api_key_here")
 
+    # Non-AIza Gemini API keys must be accepted
+    assert cm.validate_credential_format("gemini", "custom-gemini-key-1234567890") == "custom-gemini-key-1234567890"
+
 
 def test_groq_chat_streaming_tools_and_errors(tmp_path: Path) -> None:
     """Verify GroqProvider chat, streaming, tool calling, capability gating, and error redaction."""
@@ -267,6 +270,7 @@ def test_gui_direct_api_keys_apply_save_test_and_remove_sync(
     qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Entering Gemini/OpenAI/Groq keys directly in Settings GUI works across Apply, Save, Test, and Remove."""
+    from dataclasses import replace
     from unittest.mock import patch
     from config.config_manager import ConfigManager
     from core.brain import ZetroBrain
@@ -367,3 +371,54 @@ def test_gui_direct_api_keys_apply_save_test_and_remove_sync(
         assert win._settings.gemini_api_key is None
         assert win._brain.router.get_provider("gemini")._api_key == ""
         win.close()
+
+
+def test_launch_gui_opens_settings_when_gemini_key_missing(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GUI startup must NOT abort with ZETRO STARTUP FAULT when Gemini API key is missing."""
+    from dataclasses import replace
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QMessageBox
+    from config.config_manager import ConfigManager
+    from interface.app import launch_gui
+    from interface.main_window import ZetroMainWindow
+
+    for var in ("GEMINI_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+    backend = _InMemoryKeyring()
+    cm_cred = CredentialManager(backend=backend)
+    cfg = ConfigManager(
+        config_path=tmp_path / "ZETRO" / "config.json",
+        legacy_prefs_path=tmp_path / "missing_legacy.json",
+        credential_manager=cm_cred,
+        use_keyring=True,
+    )
+    cfg.set_provider("gemini")
+    cfg.set_model("gemini", "gemini-2.5-flash")
+    settings = replace(
+        cfg.to_settings(),
+        gemini_api_key=None,
+        db_path=tmp_path / "gui_startup.sqlite3",
+        log_dir=tmp_path / "logs",
+    )
+
+    with (
+        patch.object(QMessageBox, "critical") as mock_crit,
+        patch.object(ZetroMainWindow, "start_discovery"),
+        patch.object(ZetroMainWindow, "show"),
+    ):
+        rc = launch_gui(settings=settings, config_manager=cfg)
+
+    assert rc == 0
+    mock_crit.assert_not_called()
+    windows = [
+        w
+        for w in qapp.topLevelWidgets()
+        if isinstance(w, ZetroMainWindow) and w._settings.db_path == settings.db_path
+    ]
+    assert windows
+    win = windows[0]
+    assert win.stack.currentIndex() == 5  # [ SETTINGS ] tab
+    win.close()

@@ -121,8 +121,6 @@ class CredentialManager:
             raise CredentialValidationError("Groq API keys must start with 'gsk_'.")
         if prov == "openai" and not key.startswith("sk-"):
             raise CredentialValidationError("OpenAI API keys must start with 'sk-'.")
-        if prov == "gemini" and not key.startswith("AIza"):
-            raise CredentialValidationError("Gemini API keys typically start with 'AIza'.")
         return key
 
     def save_credential(self, provider: str, api_key: str) -> None:
