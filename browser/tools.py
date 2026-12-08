@@ -50,12 +50,12 @@ def register_browser_tools(
 
     def _tool_browser_open(
         url: str = "",
-        headless: bool = True,
+        headless: bool = False,
         permission_manager: Any = None,
     ) -> ToolResult:
         try:
             clean_url = validate_browser_url(url) if url.strip() else ""
-            data = _engine().open(headless=bool(headless), url=clean_url or None)
+            data = _engine().open(headless=bool(headless), url=clean_url)
             return ToolResult(success=True, output=_sanitize_output(data))
         except (BrowserError, BrowserSecurityError, Exception) as exc:
             return _fail(exc)
@@ -77,7 +77,7 @@ def register_browser_tools(
     ) -> ToolResult:
         try:
             clean_url = validate_browser_url(url) if url.strip() else ""
-            data = _engine().new_tab(url=clean_url or None)
+            data = _engine().new_tab(url=clean_url)
             return ToolResult(success=True, output=_sanitize_output(data))
         except (BrowserError, BrowserSecurityError, Exception) as exc:
             return _fail(exc)
@@ -247,13 +247,52 @@ def register_browser_tools(
         except (BrowserError, BrowserSecurityError, Exception) as exc:
             return _fail(exc)
 
+    def _tool_browser_refresh(permission_manager: Any = None) -> ToolResult:
+        try:
+            data = _engine().refresh()
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_switch_tab(
+        tab_id: int,
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            data = _engine().switch_tab(int(tab_id))
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_move_pointer(
+        x: int,
+        y: int,
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            data = _engine().move_pointer(float(x), float(y))
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_click_at(
+        x: int,
+        y: int,
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            data = _engine().click_at(float(x), float(y))
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
     specs = (
         ToolSpec(
             name="browser_open",
             description="Launch or reuse the Chromium browser session and optionally open a URL.",
             parameters=(
                 ToolParameter("url", str, required=False, description="Optional initial URL to open", default=""),
-                ToolParameter("headless", bool, required=False, description="Run headless (true) or visible window (false)", default=True),
+                ToolParameter("headless", bool, required=False, description="Run headless (true) or visible window (false)", default=False),
             ),
             operation_type=FileOperation.NONE,
             path_arg_name=None,
@@ -411,6 +450,46 @@ def register_browser_tools(
             operation_type=FileOperation.NONE,
             path_arg_name=None,
             handler=_tool_browser_go_forward,
+        ),
+        ToolSpec(
+            name="browser_refresh",
+            description="Reload/refresh the active browser page.",
+            parameters=(),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_refresh,
+        ),
+        ToolSpec(
+            name="browser_switch_tab",
+            description="Switch focus to an open browser tab by numeric tab_id.",
+            parameters=(
+                ToolParameter("tab_id", int, required=True, description="Numeric tab_id to activate"),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_switch_tab,
+        ),
+        ToolSpec(
+            name="browser_move_pointer",
+            description="Move the visible ZETRO browser pointer within the viewport (x, y).",
+            parameters=(
+                ToolParameter("x", int, required=True, description="Viewport X coordinate"),
+                ToolParameter("y", int, required=True, description="Viewport Y coordinate"),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_move_pointer,
+        ),
+        ToolSpec(
+            name="browser_click_at",
+            description="Click at viewport coordinates (x, y) inside the dedicated browser.",
+            parameters=(
+                ToolParameter("x", int, required=True, description="Viewport X coordinate"),
+                ToolParameter("y", int, required=True, description="Viewport Y coordinate"),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_click_at,
         ),
     )
 

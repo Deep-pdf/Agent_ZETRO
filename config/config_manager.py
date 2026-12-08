@@ -44,6 +44,22 @@ def default_config_path() -> Path:
 
 
 @dataclass
+class BrowserConfigSettings:
+    """Persistent non-secret browser & agent pointer configuration."""
+
+    browser_enabled: bool = True
+    browser_executable: str = ""
+    browser_startup_mode: str = "on_demand"  # "on_demand" | "auto_start"
+    visible_browser_enabled: bool = True
+    agent_pointer_enabled: bool = True
+    pointer_animation_speed: str = "normal"  # "slow" | "normal" | "fast"
+    screenshot_refresh_interval_ms: int = 1500
+    navigation_timeout_ms: int = 12000
+    default_browser_session: str = "isolated"
+    download_directory: str = ""
+
+
+@dataclass
 class ProviderConfigEntry:
     """Persistent non-secret configuration and last known state for one AI provider."""
 
@@ -223,6 +239,7 @@ class ConfigManager:
             },
             "theme": theme_defaults,
             "tasks": asdict(TaskSettings()),
+            "browser": asdict(BrowserConfigSettings()),
             "ui": {"window_width": 1240, "window_height": 800},
             "last_saved_at": "",
         }
@@ -299,7 +316,7 @@ class ConfigManager:
                     if k in target:
                         target[k] = v
 
-        for section in ("voice", "permissions", "theme", "tasks", "ui"):
+        for section in ("voice", "permissions", "theme", "tasks", "browser", "ui"):
             if isinstance(cleaned.get(section), dict):
                 for k, v in cleaned[section].items():
                     if k in merged[section]:
@@ -587,6 +604,42 @@ class ConfigManager:
                 }
             if task_settings is not None:
                 self._data["tasks"] = asdict(task_settings)
+            self._write_atomic(self._data)
+        self._notify_listeners()
+
+    def to_browser_settings(self) -> BrowserConfigSettings:
+        with self._lock:
+            b = self._data.get("browser", {})
+        defaults = BrowserConfigSettings()
+        speed = str(b.get("pointer_animation_speed", defaults.pointer_animation_speed)).strip().lower()
+        if speed not in {"slow", "normal", "fast"}:
+            speed = defaults.pointer_animation_speed
+        startup = str(b.get("browser_startup_mode", defaults.browser_startup_mode)).strip().lower()
+        if startup not in {"on_demand", "auto_start"}:
+            startup = defaults.browser_startup_mode
+        return BrowserConfigSettings(
+            browser_enabled=bool(b.get("browser_enabled", defaults.browser_enabled)),
+            browser_executable=str(b.get("browser_executable", defaults.browser_executable)).strip(),
+            browser_startup_mode=startup,
+            visible_browser_enabled=bool(b.get("visible_browser_enabled", defaults.visible_browser_enabled)),
+            agent_pointer_enabled=bool(b.get("agent_pointer_enabled", defaults.agent_pointer_enabled)),
+            pointer_animation_speed=speed,
+            screenshot_refresh_interval_ms=max(
+                400, min(15000, int(b.get("screenshot_refresh_interval_ms", defaults.screenshot_refresh_interval_ms)))
+            ),
+            navigation_timeout_ms=max(
+                2000, min(60000, int(b.get("navigation_timeout_ms", defaults.navigation_timeout_ms)))
+            ),
+            default_browser_session=str(
+                b.get("default_browser_session", defaults.default_browser_session)
+            ).strip()
+            or "isolated",
+            download_directory=str(b.get("download_directory", defaults.download_directory)).strip(),
+        )
+
+    def save_browser_settings(self, cfg: BrowserConfigSettings) -> None:
+        with self._lock:
+            self._data["browser"] = asdict(cfg)
             self._write_atomic(self._data)
         self._notify_listeners()
 

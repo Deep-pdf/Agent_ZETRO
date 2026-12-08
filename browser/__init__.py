@@ -1,5 +1,6 @@
 """Intelligent, permission-gated Playwright browser automation package for ZETRO."""
 
+from browser.controller import BrowserController
 from browser.engine import BrowserEngine, BrowserError, BrowserStatusSnapshot, get_shared_browser_engine
 from browser.security import (
     BrowserSecurityError,
@@ -9,6 +10,7 @@ from browser.security import (
 )
 
 __all__ = [
+    "BrowserController",
     "BrowserEngine",
     "BrowserError",
     "BrowserSecurityError",

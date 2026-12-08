@@ -282,8 +282,99 @@ class TaskPlanner:
                 max_retries=self._max_retries,
             )
 
-        # 0b. Deterministic explicit-URL browser task (open + read/screenshot/extract_links)
+        # 0b. Deterministic explicit-URL or named-site browser task
         if op_spec.operation == FilesystemIntent.BROWSER_TASK:
+            site_map = {
+                "google": ("https://www.google.com", "textarea[name='q'], input[name='q']"),
+                "youtube": ("https://www.youtube.com", "input[name='search_query'], input#search, [role='combobox']"),
+                "bing": ("https://www.bing.com", "input[name='q'], textarea[name='q']"),
+                "duckduckgo": ("https://duckduckgo.com", "input[name='q']"),
+                "wikipedia": ("https://www.wikipedia.org", "input[name='search']"),
+                "github": ("https://github.com", "input[name='q']"),
+            }
+            site_search_m = re.search(
+                r"\bopen\s+(google|youtube|bing|duckduckgo|wikipedia|github)\b.*?\bsearch\s+(?:for\s+)?(.+?)(?:,\s*(?:and\s+)?(?:tell|return|give|show|extract|summarize|list)|\.|$)",
+                text,
+                re.IGNORECASE,
+            )
+            if site_search_m:
+                site_key = site_search_m.group(1).lower()
+                query_str = site_search_m.group(2).strip(" .,'\"")
+                site_url, search_sel = site_map[site_key]
+                return TaskPlan(
+                    task_id=task_id,
+                    original_request=text,
+                    objective=f"Open {site_key.title()}, search for '{query_str}', and inspect results",
+                    steps=[
+                        PlanStep(
+                            step_id=1,
+                            title=f"Open visible browser at {site_key.title()}",
+                            operation_type=FilesystemIntent.BROWSER_TASK,
+                            tool_name="browser_open",
+                            arguments={"url": site_url, "headless": False},
+                            dependencies=[],
+                            expected_result=f"{site_key.title()} loaded in visible browser.",
+                            retry_policy=RetryPolicy(max_retries=self._max_retries),
+                            verification=VerificationSpec(kind="tool_success"),
+                        ),
+                        PlanStep(
+                            step_id=2,
+                            title="Observe landing page",
+                            operation_type=FilesystemIntent.BROWSER_TASK,
+                            tool_name="browser_read_page",
+                            arguments={"max_chars": 4000},
+                            dependencies=[1],
+                            expected_result="Landing page observed.",
+                            retry_policy=RetryPolicy(max_retries=self._max_retries),
+                            verification=VerificationSpec(kind="tool_success"),
+                        ),
+                        PlanStep(
+                            step_id=3,
+                            title=f"Enter search query '{query_str}'",
+                            operation_type=FilesystemIntent.BROWSER_TASK,
+                            tool_name="browser_fill",
+                            arguments={"target": search_sel, "value": query_str},
+                            dependencies=[2],
+                            expected_result="Search query entered.",
+                            retry_policy=RetryPolicy(max_retries=self._max_retries),
+                            verification=VerificationSpec(kind="tool_success"),
+                        ),
+                        PlanStep(
+                            step_id=4,
+                            title="Submit search query",
+                            operation_type=FilesystemIntent.BROWSER_TASK,
+                            tool_name="browser_press_key",
+                            arguments={"key": "Enter"},
+                            dependencies=[3],
+                            expected_result="Search results loaded.",
+                            retry_policy=RetryPolicy(max_retries=self._max_retries),
+                            verification=VerificationSpec(kind="tool_success"),
+                        ),
+                        PlanStep(
+                            step_id=5,
+                            title="Read search results page",
+                            operation_type=FilesystemIntent.BROWSER_TASK,
+                            tool_name="browser_read_page",
+                            arguments={"max_chars": 8000},
+                            dependencies=[4],
+                            expected_result="Results text captured.",
+                            retry_policy=RetryPolicy(max_retries=self._max_retries),
+                            verification=VerificationSpec(kind="tool_success"),
+                        ),
+                        PlanStep(
+                            step_id=6,
+                            title="Extract visible result links and titles",
+                            operation_type=FilesystemIntent.BROWSER_TASK,
+                            tool_name="browser_extract_links",
+                            arguments={"max_links": 20},
+                            dependencies=[5],
+                            expected_result="Result titles and links extracted.",
+                            retry_policy=RetryPolicy(max_retries=self._max_retries),
+                            verification=VerificationSpec(kind="tool_success"),
+                        ),
+                    ],
+                )
+
             url_m = re.search(r"https?://[^\s,'\"]+", text)
             if url_m and not any(w in low for w in ("click", "type", "fill", "login", "submit", "form", "tab")):
                 target_url = url_m.group(0).rstrip(".,;)")
@@ -839,7 +930,10 @@ class TaskPlanner:
         last_model = provider.model
         last_reason = decision.reason
 
-        if self._prefer_local and getattr(provider, "name", provider_key) == "local":
+        if (
+            (self._prefer_local and getattr(provider, "name", provider_key) == "local")
+            or spec.operation in {FilesystemIntent.BROWSER_TASK, FilesystemIntent.WEB_RESEARCH}
+        ):
             fast_det = self._deterministic_plan(task_id, request_text, spec)
             if fast_det is not None:
                 return PlanOutcome(

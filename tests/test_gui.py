@@ -87,11 +87,12 @@ def test_main_window_chassis_and_navigation(qapp: QApplication, tmp_path: Path) 
         "[ MEMORY ]",
         "[ MODULES ]",
         "[ BROWSER ]",
+        "[ AGENT CONTROL ]",
         "[ SETTINGS ]",
     ]
     assert window.stack.currentIndex() == 1  # Starts on [ TERMINAL ]
 
-    for idx in range(7):
+    for idx in range(8):
         window.switch_tab(idx)
         assert window.stack.currentIndex() == idx
 

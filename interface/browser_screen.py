@@ -82,7 +82,7 @@ class BrowserScreen(QWidget):
         hl.addWidget(self.session_label)
 
         self.headless_chk = QCheckBox("HEADLESS")
-        self.headless_chk.setChecked(True)
+        self.headless_chk.setChecked(self._engine.headless)
         self.headless_chk.toggled.connect(self._on_headless_toggled)
         hl.addWidget(self.headless_chk)
 

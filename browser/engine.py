@@ -10,6 +10,12 @@ import queue
 import threading
 from typing import Any, Callable
 
+from browser.pointer import (
+    SPEED_DURATION_MS,
+    get_pointer_init_script,
+    remove_pointer_overlay,
+    update_pointer_overlay,
+)
 from browser.security import (
     BrowserSecurityError,
     is_destructive_guess_target,
@@ -44,19 +50,38 @@ class BrowserStatusSnapshot:
     tabs: tuple[BrowserTabInfo, ...] = ()
     last_screenshot_path: str = ""
     last_error: str = ""
+    pointer_enabled: bool = True
+    pointer_speed: str = "normal"
+    pointer_x: float = 0.0
+    pointer_y: float = 0.0
+    pointer_state: str = "idle"
+    current_action: str = ""
+    last_action: str = ""
+    csp_fallback: bool = False
 
 
 class BrowserEngine:
-    """Manages a Playwright Chromium session on a dedicated thread-safe worker."""
+    """Manages a dedicated visible Playwright Chromium session on a thread-safe worker."""
+
+    VIEWPORT_WIDTH: int = 1280
+    VIEWPORT_HEIGHT: int = 800
 
     def __init__(
         self,
         *,
-        headless: bool = True,
+        headless: bool = False,
         default_timeout_ms: int = 12000,
+        executable_path: str = "",
+        pointer_enabled: bool = True,
+        pointer_speed: str = "normal",
     ) -> None:
         self._headless = bool(headless)
         self._default_timeout_ms = max(2000, int(default_timeout_ms))
+        self._executable_path = (executable_path or "").strip()
+        self._pointer_enabled = bool(pointer_enabled)
+        self._pointer_speed = (pointer_speed or "normal").lower()
+        if self._pointer_speed not in SPEED_DURATION_MS:
+            self._pointer_speed = "normal"
         self._logger = logging.getLogger("zetro.browser.engine")
 
         self._lock = threading.RLock()
@@ -71,6 +96,12 @@ class BrowserEngine:
         self._active_idx: int = -1
         self._last_screenshot_path: str = ""
         self._last_error: str = ""
+        self._pointer_x: float = 640.0
+        self._pointer_y: float = 400.0
+        self._pointer_state: str = "idle"
+        self._current_action: str = ""
+        self._last_action: str = ""
+        self._csp_fallback: bool = False
 
     @property
     def headless(self) -> bool:
@@ -135,6 +166,7 @@ class BrowserEngine:
             self._headless = bool(headless)
 
         if self._browser is None or not self._browser.is_connected():
+            self._shutdown_playwright_sync()
             try:
                 from playwright.sync_api import sync_playwright
             except ImportError as exc:
@@ -144,11 +176,15 @@ class BrowserEngine:
 
             try:
                 self._pw = sync_playwright().start()
-                self._browser = self._pw.chromium.launch(headless=self._headless)
+                launch_kwargs: dict[str, Any] = {"headless": self._headless}
+                if self._executable_path:
+                    launch_kwargs["executable_path"] = self._executable_path
+                self._browser = self._pw.chromium.launch(**launch_kwargs)
                 self._context = self._browser.new_context(
                     accept_downloads=False,
-                    viewport={"width": 1280, "height": 800},
+                    viewport={"width": self.VIEWPORT_WIDTH, "height": self.VIEWPORT_HEIGHT},
                 )
+                self._context.add_init_script(get_pointer_init_script())
                 self._context.set_default_timeout(self._default_timeout_ms)
                 self._pages = []
                 self._active_idx = -1
@@ -194,6 +230,14 @@ class BrowserEngine:
                 tabs=(),
                 last_screenshot_path=self._last_screenshot_path,
                 last_error=self._last_error,
+                pointer_enabled=self._pointer_enabled,
+                pointer_speed=self._pointer_speed,
+                pointer_x=self._pointer_x,
+                pointer_y=self._pointer_y,
+                pointer_state=self._pointer_state,
+                current_action=self._current_action,
+                last_action=self._last_action,
+                csp_fallback=self._csp_fallback,
             )
         self._pages = [p for p in self._pages if not p.is_closed()]
         tabs: list[BrowserTabInfo] = []
@@ -224,7 +268,60 @@ class BrowserEngine:
             tabs=tuple(tabs),
             last_screenshot_path=self._last_screenshot_path,
             last_error=self._last_error,
+            pointer_enabled=self._pointer_enabled,
+            pointer_speed=self._pointer_speed,
+            pointer_x=self._pointer_x,
+            pointer_y=self._pointer_y,
+            pointer_state=self._pointer_state,
+            current_action=self._current_action,
+            last_action=self._last_action,
+            csp_fallback=self._csp_fallback,
         )
+
+    def _clamp_viewport(self, x: float, y: float) -> tuple[float, float]:
+        cx = max(0.0, min(float(x), float(self.VIEWPORT_WIDTH - 1)))
+        cy = max(0.0, min(float(y), float(self.VIEWPORT_HEIGHT - 1)))
+        return cx, cy
+
+    def _animate_pointer_sync(
+        self,
+        page: Any,
+        x: float,
+        y: float,
+        state: str,
+        label: str,
+        box: dict[str, float] | None = None,
+    ) -> None:
+        cx, cy = self._clamp_viewport(x, y)
+        self._pointer_x = cx
+        self._pointer_y = cy
+        self._pointer_state = state
+        self._current_action = label
+        if not self._pointer_enabled:
+            self._csp_fallback = False
+            return
+        ok = update_pointer_overlay(
+            page,
+            x=cx,
+            y=cy,
+            state=state,
+            label=label,
+            speed=self._pointer_speed,
+            box=box,
+        )
+        self._csp_fallback = not ok
+
+    def _animate_locator_sync(self, page: Any, loc: Any, state: str, label: str) -> None:
+        try:
+            box = loc.bounding_box()
+        except Exception:
+            box = None
+        if box and box.get("width", 0) > 0 and box.get("height", 0) > 0:
+            tx = float(box["x"]) + float(box["width"]) / 2.0
+            ty = float(box["y"]) + float(box["height"]) / 2.0
+            self._animate_pointer_sync(page, tx, ty, state, label, box=box)
+        else:
+            self._animate_pointer_sync(page, self._pointer_x, self._pointer_y, state, label)
 
     def _locate_element_sync(
         self,
@@ -242,7 +339,7 @@ class BrowserEngine:
 
         candidates: list[tuple[str, Any]] = []
 
-        if role.strip():
+        if role and role.strip():
             candidates.append((f"role={role}", page.get_by_role(role.strip(), name=target, exact=exact)))
 
         if kind in {"input", "type", "fill"}:
@@ -297,8 +394,57 @@ class BrowserEngine:
                 tabs=(),
                 last_screenshot_path=self._last_screenshot_path,
                 last_error=self._last_error,
+                pointer_enabled=self._pointer_enabled,
+                pointer_speed=self._pointer_speed,
+                pointer_x=self._pointer_x,
+                pointer_y=self._pointer_y,
+                pointer_state=self._pointer_state,
+                current_action=self._current_action,
+                last_action=self._last_action,
+                csp_fallback=self._csp_fallback,
             )
         return self._run_on_worker(self._tab_snapshot_sync)
+
+    def set_pointer_enabled(self, enabled: bool) -> BrowserStatusSnapshot:
+        def _op() -> BrowserStatusSnapshot:
+            self._pointer_enabled = bool(enabled)
+            if self._browser is not None and self._browser.is_connected():
+                for page in list(self._pages):
+                    if not page.is_closed():
+                        if self._pointer_enabled:
+                            update_pointer_overlay(
+                                page,
+                                x=self._pointer_x,
+                                y=self._pointer_y,
+                                state="idle",
+                                label="ZETRO",
+                                speed=self._pointer_speed,
+                            )
+                        else:
+                            remove_pointer_overlay(page)
+            return self._tab_snapshot_sync()
+
+        return self._run_on_worker(_op)
+
+    def set_pointer_speed(self, speed: str) -> None:
+        cleaned = (speed or "normal").strip().lower()
+        if cleaned in SPEED_DURATION_MS:
+            self._pointer_speed = cleaned
+
+    def set_timeout_ms(self, timeout_ms: int) -> None:
+        val = max(2000, int(timeout_ms))
+        self._default_timeout_ms = val
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            def _op() -> None:
+                if self._context is not None:
+                    self._context.set_default_timeout(val)
+                for p in self._pages:
+                    if not p.is_closed():
+                        p.set_default_timeout(val)
+            try:
+                self._run_on_worker(_op)
+            except Exception:
+                pass
 
     def set_headless(self, headless: bool) -> BrowserStatusSnapshot:
         def _op() -> BrowserStatusSnapshot:
@@ -349,12 +495,16 @@ class BrowserEngine:
 
         def _op() -> dict[str, Any]:
             page = self._ensure_session_sync()
+            self._animate_pointer_sync(page, self._pointer_x, self._pointer_y, "waiting", "NAVIGATING")
             try:
                 page.goto(clean_url, wait_until="domcontentloaded")
             except Exception as exc:
                 self._last_error = str(exc)
+                self._animate_pointer_sync(page, self._pointer_x, self._pointer_y, "error", "NAV ERROR")
                 raise BrowserError(f"Navigation failed for '{clean_url}': {exc}") from exc
             self._last_error = ""
+            self._last_action = f"Navigated to {clean_url}"
+            self._animate_pointer_sync(page, self._pointer_x, self._pointer_y, "idle", "READY")
             return {
                 "url": redact_browser_secrets(page.url),
                 "title": page.title() or "",
@@ -433,11 +583,14 @@ class BrowserEngine:
         def _op() -> dict[str, Any]:
             page = self._active_page_sync()
             loc = self._locate_element_sync(page, selector_or_text, kind="click", role=role, exact=exact)
+            self._animate_locator_sync(page, loc, "clicking", f"CLICK: {selector_or_text[:18]}")
             loc.click()
             try:
                 page.wait_for_load_state("domcontentloaded", timeout=3000)
             except Exception:
                 pass
+            self._last_action = f"Clicked '{selector_or_text}'"
+            self._animate_pointer_sync(page, self._pointer_x, self._pointer_y, "idle", "READY")
             return {
                 "clicked": selector_or_text,
                 "url": redact_browser_secrets(page.url),
@@ -450,9 +603,12 @@ class BrowserEngine:
         def _op() -> dict[str, Any]:
             page = self._active_page_sync()
             loc = self._locate_element_sync(page, selector_or_label, kind="type")
+            self._animate_locator_sync(page, loc, "typing", f"TYPE: {selector_or_label[:18]}")
             if clear_first:
                 loc.fill("")
             loc.type(text)
+            self._last_action = f"Typed into '{selector_or_label}'"
+            self._animate_pointer_sync(page, self._pointer_x, self._pointer_y, "idle", "READY")
             return {"typed_into": selector_or_label, "length": len(text)}
 
         return self._run_on_worker(_op)
@@ -461,15 +617,18 @@ class BrowserEngine:
         def _op() -> dict[str, Any]:
             page = self._active_page_sync()
             loc = self._locate_element_sync(page, selector_or_label, kind="fill")
+            self._animate_locator_sync(page, loc, "typing", f"FILL: {selector_or_label[:18]}")
             loc.fill(value)
+            self._last_action = f"Filled '{selector_or_label}'"
+            self._animate_pointer_sync(page, self._pointer_x, self._pointer_y, "idle", "READY")
             return {"filled": selector_or_label, "length": len(value)}
 
         return self._run_on_worker(_op)
 
-    def press_key(self, key: str, selector_or_label: str = "") -> dict[str, Any]:
+    def press_key(self, key: str, selector_or_label: str | None = "") -> dict[str, Any]:
         def _op() -> dict[str, Any]:
             page = self._active_page_sync()
-            if selector_or_label.strip():
+            if selector_or_label and selector_or_label.strip():
                 loc = self._locate_element_sync(page, selector_or_label, kind="input")
                 loc.press(key)
             else:
@@ -483,12 +642,23 @@ class BrowserEngine:
         return self._run_on_worker(_op)
 
     def scroll(self, direction: str = "down", amount: int = 500) -> dict[str, Any]:
-        dy = abs(int(amount)) * (-1 if direction.strip().lower() == "up" else 1)
+        dir_low = (direction or "down").strip().lower()
 
         def _op() -> dict[str, Any]:
             page = self._active_page_sync()
-            page.mouse.wheel(0, dy)
-            return {"scrolled": direction, "delta_y": dy}
+            self._animate_pointer_sync(page, self._pointer_x, self._pointer_y, "moving", f"SCROLL: {dir_low.upper()}")
+            if dir_low == "top":
+                page.evaluate("() => window.scrollTo(0, 0)")
+                dy = 0
+            elif dir_low == "bottom":
+                page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
+                dy = 0
+            else:
+                dy = abs(int(amount)) * (-1 if dir_low == "up" else 1)
+                page.mouse.wheel(0, dy)
+            self._last_action = f"Scrolled {dir_low}"
+            self._animate_pointer_sync(page, self._pointer_x, self._pointer_y, "idle", "READY")
+            return {"scrolled": dir_low, "delta_y": dy}
 
         return self._run_on_worker(_op)
 
@@ -591,7 +761,65 @@ class BrowserEngine:
         def _op() -> dict[str, Any]:
             page = self._active_page_sync()
             page.go_forward(wait_until="domcontentloaded")
+            self._last_action = "Navigated forward"
             return {"url": redact_browser_secrets(page.url), "title": page.title() or ""}
+
+        return self._run_on_worker(_op)
+
+    def refresh(self) -> dict[str, Any]:
+        def _op() -> dict[str, Any]:
+            page = self._active_page_sync()
+            self._animate_pointer_sync(page, self._pointer_x, self._pointer_y, "waiting", "REFRESHING")
+            page.reload(wait_until="domcontentloaded")
+            self._last_action = "Refreshed page"
+            self._animate_pointer_sync(page, self._pointer_x, self._pointer_y, "idle", "READY")
+            return {"url": redact_browser_secrets(page.url), "title": page.title() or ""}
+
+        return self._run_on_worker(_op)
+
+    def move_pointer(self, x: float, y: float) -> dict[str, Any]:
+        def _op() -> dict[str, Any]:
+            page = self._active_page_sync()
+            cx, cy = self._clamp_viewport(x, y)
+            self._animate_pointer_sync(page, cx, cy, "moving", f"MOVE ({int(cx)},{int(cy)})")
+            page.mouse.move(cx, cy)
+            self._last_action = f"Moved pointer to ({int(cx)}, {int(cy)})"
+            return {"x": cx, "y": cy, "csp_fallback": self._csp_fallback}
+
+        return self._run_on_worker(_op)
+
+    def click_at(self, x: float, y: float) -> dict[str, Any]:
+        def _op() -> dict[str, Any]:
+            page = self._active_page_sync()
+            cx, cy = self._clamp_viewport(x, y)
+            self._animate_pointer_sync(page, cx, cy, "clicking", f"CLICK ({int(cx)},{int(cy)})")
+            page.mouse.click(cx, cy)
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=2500)
+            except Exception:
+                pass
+            self._last_action = f"Clicked viewport ({int(cx)}, {int(cy)})"
+            self._animate_pointer_sync(page, cx, cy, "idle", "READY")
+            return {
+                "x": cx,
+                "y": cy,
+                "url": redact_browser_secrets(page.url),
+                "title": page.title() or "",
+            }
+
+        return self._run_on_worker(_op)
+
+    def get_page_title(self) -> str:
+        def _op() -> str:
+            page = self._active_page_sync()
+            return page.title() or ""
+
+        return self._run_on_worker(_op)
+
+    def get_current_url(self) -> str:
+        def _op() -> str:
+            page = self._active_page_sync()
+            return redact_browser_secrets(page.url)
 
         return self._run_on_worker(_op)
 
@@ -601,9 +829,9 @@ _SHARED_ENGINE: BrowserEngine | None = None
 
 
 def get_shared_browser_engine() -> BrowserEngine:
-    """Return the process-wide shared BrowserEngine instance."""
+    """Return the process-wide shared BrowserEngine instance (visible mode by default)."""
     global _SHARED_ENGINE
     with _SHARED_ENGINE_LOCK:
         if _SHARED_ENGINE is None:
-            _SHARED_ENGINE = BrowserEngine(headless=True)
+            _SHARED_ENGINE = BrowserEngine(headless=False)
         return _SHARED_ENGINE

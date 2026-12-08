@@ -102,12 +102,16 @@ OPERATION_ALLOWED_TOOLS: dict[str, tuple[str, ...]] = {
         "browser_navigate",
         "browser_new_tab",
         "browser_close_tab",
+        "browser_switch_tab",
         "browser_list_tabs",
         "browser_click",
+        "browser_click_at",
+        "browser_move_pointer",
         "browser_type",
         "browser_fill",
         "browser_press_key",
         "browser_scroll",
+        "browser_refresh",
         "browser_read_page",
         "browser_find_text",
         "browser_extract_links",
@@ -180,11 +184,18 @@ def classify_filesystem_intent(request_text: str) -> IntentClassification:
 
     # 0. Web research / browser automation
     has_url = bool(re.search(r"https?://", low))
+    has_site_search = bool(
+        re.search(
+            r"\bopen\s+(?:google|youtube|bing|duckduckgo|github|wikipedia|reddit|amazon)\b",
+            low,
+        )
+    )
     has_browser_words = bool(
         re.search(
             r"\b(browser|webpage|web\s*page|website|tab|screenshot|scroll|click\s+on|navigate\s+to)\b",
             low,
         )
+        or has_site_search
     )
     has_research_words = bool(
         re.search(
@@ -192,7 +203,8 @@ def classify_filesystem_intent(request_text: str) -> IntentClassification:
             low,
         )
         or (
-            re.search(r"\bsearch\s+(?:for|about)\b", low)
+            not has_site_search
+            and re.search(r"\bsearch\s+(?:for|about)\b", low)
             and re.search(r"\b(visit|open|sources?|pages?|links?|summarize|website)\b", low)
         )
     )

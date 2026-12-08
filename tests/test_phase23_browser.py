@@ -412,9 +412,9 @@ def test_browser_screen_gui_widget(qapp, tmp_path: Path) -> None:
     screen = BrowserScreen(browser_engine=engine)
     screen.refresh_from_engine()
     assert "OFFLINE" in screen.session_label.text()
-    assert "HEADLESS" in screen.session_label.text()
-
-    screen.headless_chk.setChecked(False)
-    screen.refresh_from_engine()
     assert "VISIBLE" in screen.session_label.text()
+
+    screen.headless_chk.setChecked(True)
+    screen.refresh_from_engine()
+    assert "HEADLESS" in screen.session_label.text()
     screen.close()
