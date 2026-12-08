@@ -25,6 +25,8 @@ class FilesystemIntent:
     READ_FILE = "READ_FILE"
     LIST_DIRECTORY = "LIST_DIRECTORY"
     SEARCH_FILES = "SEARCH_FILES"
+    BROWSER_TASK = "BROWSER_TASK"
+    WEB_RESEARCH = "WEB_RESEARCH"
     MULTI_STEP = "MULTI_STEP"
     GENERAL = "GENERAL"
     AMBIGUOUS = "AMBIGUOUS"
@@ -95,6 +97,41 @@ OPERATION_ALLOWED_TOOLS: dict[str, tuple[str, ...]] = {
         "list_directory",
         "get_file_metadata",
     ),
+    FilesystemIntent.BROWSER_TASK: (
+        "browser_open",
+        "browser_navigate",
+        "browser_new_tab",
+        "browser_close_tab",
+        "browser_list_tabs",
+        "browser_click",
+        "browser_type",
+        "browser_fill",
+        "browser_press_key",
+        "browser_scroll",
+        "browser_read_page",
+        "browser_find_text",
+        "browser_extract_links",
+        "browser_take_screenshot",
+        "browser_go_back",
+        "browser_go_forward",
+        "create_text_file",
+        "read_file",
+    ),
+    FilesystemIntent.WEB_RESEARCH: (
+        "browser_open",
+        "browser_navigate",
+        "browser_new_tab",
+        "browser_close_tab",
+        "browser_list_tabs",
+        "browser_read_page",
+        "browser_find_text",
+        "browser_extract_links",
+        "browser_scroll",
+        "browser_take_screenshot",
+        "create_text_file",
+        "read_file",
+        "llm_summarize",
+    ),
 }
 
 _COMPATIBLE_TOOLS: dict[str, frozenset[str]] = {
@@ -140,6 +177,35 @@ def classify_filesystem_intent(request_text: str) -> IntentClassification:
     low = text.lower()
     if not low:
         return IntentClassification(FilesystemIntent.GENERAL, "Empty request.")
+
+    # 0. Web research / browser automation
+    has_url = bool(re.search(r"https?://", low))
+    has_browser_words = bool(
+        re.search(
+            r"\b(browser|webpage|web\s*page|website|tab|screenshot|scroll|click\s+on|navigate\s+to)\b",
+            low,
+        )
+    )
+    has_research_words = bool(
+        re.search(
+            r"\b(research|web\s+search|search\s+online|search\s+the\s+web|sources?|articles?)\b",
+            low,
+        )
+        or (
+            re.search(r"\bsearch\s+(?:for|about)\b", low)
+            and re.search(r"\b(visit|open|sources?|pages?|links?|summarize|website)\b", low)
+        )
+    )
+    if has_research_words:
+        return IntentClassification(
+            FilesystemIntent.WEB_RESEARCH,
+            "Request specifies multi-step web research using browser tools.",
+        )
+    if has_url or has_browser_words:
+        return IntentClassification(
+            FilesystemIntent.BROWSER_TASK,
+            "Request specifies browser automation.",
+        )
 
     # 1. Compound sequential update + copy (e.g. "Change the content of yo yo to ... and create a copy ... inside Documents")
     if _is_overwrite_phrase(low) and _is_copy_phrase(low) and not re.search(r"\b(rename|delete|move)\b", low):

@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from browser.engine import get_shared_browser_engine
 from config.config_manager import ConfigManager
 from config.preferences import (
     save_permission_preferences,
@@ -41,6 +42,7 @@ from core.discovery import (
 )
 from core.router import AIRouter
 from interface.approval_dialog import AuthorizationDialog, PathSelectionDialog
+from interface.browser_screen import BrowserScreen
 from interface.crt_effects import CRTOverlay
 from interface.screens import (
     MemoryScreen,
@@ -80,6 +82,7 @@ class ZetroMainWindow(QMainWindow):
         "TASKS",
         "MEMORY",
         "MODULES",
+        "BROWSER",
         "SETTINGS",
     )
 
@@ -306,6 +309,7 @@ class ZetroMainWindow(QMainWindow):
             tool_registry=create_default_registry(),
             permission_manager=self._permission_manager,
         )
+        self.browser_screen = BrowserScreen(browser_engine=get_shared_browser_engine())
         self.settings_screen = SettingsScreen(
             self._settings,
             self._theme,
@@ -335,6 +339,7 @@ class ZetroMainWindow(QMainWindow):
             lambda msg: self.footer_center.setText(f"STATUS: {msg}")
         )
         self.memory_screen.status_message.connect(self._on_status_notice)
+        self.browser_screen.status_message.connect(self._on_status_notice)
         self.settings_screen.settings_applied.connect(self._on_settings_applied)
         self.settings_screen.permissions_changed.connect(self._on_permissions_changed)
         self.settings_screen.credential_updated.connect(self._on_credential_updated)
@@ -347,7 +352,8 @@ class ZetroMainWindow(QMainWindow):
         self.stack.addWidget(self.tasks_screen)     # 2
         self.stack.addWidget(self.memory_screen)    # 3
         self.stack.addWidget(self.modules_screen)   # 4
-        self.stack.addWidget(self.settings_screen)  # 5
+        self.stack.addWidget(self.browser_screen)   # 5
+        self.stack.addWidget(self.settings_screen)  # 6
         root.addWidget(self.stack, stretch=1)
 
         # 5. Bottom Pip-Boy Status Footer
@@ -1619,6 +1625,10 @@ class ZetroMainWindow(QMainWindow):
     def _on_stop_speaking(self) -> None:
         """Immediately halt active TTS playback."""
         self._tts.stop()
+        try:
+            get_shared_browser_engine().close()
+        except Exception:
+            pass
         self.terminal_screen.waveform.set_active(False)
         self.terminal_screen.stop_voice_button.setEnabled(False)
         self.terminal_screen.voice_status_label.setText(
@@ -1669,6 +1679,10 @@ class ZetroMainWindow(QMainWindow):
         if self._recorder.is_recording:
             self._recorder.stop()
         self._tts.stop()
+        try:
+            get_shared_browser_engine().close()
+        except Exception:
+            pass
         self.terminal_screen._cursor_timer.stop()
         self.terminal_screen._spinner_timer.stop()
         self.terminal_screen._typing_timer.stop()

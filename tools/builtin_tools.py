@@ -728,8 +728,8 @@ def _tool_get_datetime(permission_manager: PermissionManager) -> ToolResult:
     )
 
 
-def create_default_registry() -> ToolRegistry:
-    """Build and return a ToolRegistry populated with ZETRO's safe Phase 8 tools."""
+def create_default_registry(browser_engine: Any | None = None) -> ToolRegistry:
+    """Build and return a ToolRegistry populated with ZETRO's safe Phase 8+ tools."""
     registry = ToolRegistry()
 
     registry.register(
@@ -1008,5 +1008,9 @@ def create_default_registry() -> ToolRegistry:
             handler=_tool_get_datetime,
         )
     )
+
+    from browser.tools import register_browser_tools
+
+    register_browser_tools(registry, browser_engine=browser_engine)
 
     return registry

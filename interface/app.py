@@ -119,7 +119,7 @@ def launch_gui(
                 f"{item.name}: {item.message}. Enter and save your API key in Settings -> Cloud AI Providers.",
                 is_error=False,
             )
-        window.switch_tab(5)  # Open [ SETTINGS ] so user can enter API key directly
+        window.switch_tab(window.TAB_NAMES.index("SETTINGS"))  # Open [ SETTINGS ] so user can enter API key directly
     window.show()
     logger.info(
         "Started ZETRO GUI (provider=%s, model=%s, config=%s)",

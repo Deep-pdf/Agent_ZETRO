@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from browser.research import build_web_research_plan
 from core.router import AIRouter
 from providers.base_provider import ChatMessage, ProviderError, ProviderResponse
 from security.path_resolver import FilesystemContext, SmartPathResolver
@@ -272,6 +273,87 @@ class TaskPlanner:
         """Deterministic structured plan builder for well-defined local/cloud workflows."""
         text = request_text.strip()
         low = text.lower()
+
+        # 0. Multi-step Web Research workflow
+        if op_spec.operation == FilesystemIntent.WEB_RESEARCH:
+            return build_web_research_plan(
+                task_id,
+                text,
+                max_retries=self._max_retries,
+            )
+
+        # 0b. Deterministic explicit-URL browser task (open + read/screenshot/extract_links)
+        if op_spec.operation == FilesystemIntent.BROWSER_TASK:
+            url_m = re.search(r"https?://[^\s,'\"]+", text)
+            if url_m and not any(w in low for w in ("click", "type", "fill", "login", "submit", "form", "tab")):
+                target_url = url_m.group(0).rstrip(".,;)")
+                steps: list[PlanStep] = [
+                    PlanStep(
+                        step_id=1,
+                        title=f"Open {target_url} in browser",
+                        operation_type=FilesystemIntent.BROWSER_TASK,
+                        tool_name="browser_open",
+                        arguments={"url": target_url, "headless": True},
+                        dependencies=[],
+                        expected_result="Browser opened at target URL.",
+                        retry_policy=RetryPolicy(max_retries=self._max_retries),
+                        verification=VerificationSpec(kind="tool_success"),
+                    )
+                ]
+                prev_id = 1
+                next_id = 2
+                if "screenshot" in low:
+                    steps.append(
+                        PlanStep(
+                            step_id=next_id,
+                            title="Capture browser screenshot",
+                            operation_type=FilesystemIntent.BROWSER_TASK,
+                            tool_name="browser_take_screenshot",
+                            arguments={},
+                            dependencies=[prev_id],
+                            expected_result="Screenshot saved.",
+                            retry_policy=RetryPolicy(max_retries=self._max_retries),
+                            verification=VerificationSpec(kind="tool_success"),
+                        )
+                    )
+                    prev_id = next_id
+                    next_id += 1
+                if any(w in low for w in ("link", "links", "extract")):
+                    steps.append(
+                        PlanStep(
+                            step_id=next_id,
+                            title="Extract links from page",
+                            operation_type=FilesystemIntent.BROWSER_TASK,
+                            tool_name="browser_extract_links",
+                            arguments={"max_links": 30},
+                            dependencies=[prev_id],
+                            expected_result="Page links extracted.",
+                            retry_policy=RetryPolicy(max_retries=self._max_retries),
+                            verification=VerificationSpec(kind="tool_success"),
+                        )
+                    )
+                    prev_id = next_id
+                    next_id += 1
+                if len(steps) == 1 or any(w in low for w in ("read", "summar", "content", "text", "title", "what")):
+                    steps.append(
+                        PlanStep(
+                            step_id=next_id,
+                            title="Read browser page content",
+                            operation_type=FilesystemIntent.BROWSER_TASK,
+                            tool_name="browser_read_page",
+                            arguments={"max_chars": 8000},
+                            dependencies=[prev_id],
+                            expected_result="Page text read.",
+                            retry_policy=RetryPolicy(max_retries=self._max_retries),
+                            verification=VerificationSpec(kind="tool_success"),
+                        )
+                    )
+                return TaskPlan(
+                    task_id=task_id,
+                    original_request=text,
+                    objective=f"Browse {target_url}",
+                    steps=steps,
+                )
 
         # 1. Search + Copy + Read + Summarize + Save workflow
         if (

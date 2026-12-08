@@ -420,5 +420,5 @@ def test_launch_gui_opens_settings_when_gemini_key_missing(
     ]
     assert windows
     win = windows[0]
-    assert win.stack.currentIndex() == 5  # [ SETTINGS ] tab
+    assert win.stack.currentIndex() == win.TAB_NAMES.index("SETTINGS")  # [ SETTINGS ] tab
     win.close()

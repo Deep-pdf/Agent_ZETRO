@@ -12,6 +12,7 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 
+from browser.security import is_sensitive_browser_action
 from core.router import AIRouter
 from memory.manager import MemoryManager
 from providers.base_provider import ChatMessage, ProviderError, ProviderResponse, ToolCall
@@ -463,16 +464,21 @@ class TaskExecutor:
         if perm_check.resolved_args is not None:
             effective_args = perm_check.resolved_args
 
+        sensitive_browser, sensitive_reason = is_sensitive_browser_action(tool_name, effective_args)
+        force_approval = perm_check.valid and (perm_check.needs_approval or sensitive_browser)
+        approval_op = "BROWSER_SENSITIVE" if sensitive_browser else perm_check.operation
+        approval_reason = sensitive_reason if sensitive_browser else perm_check.reason
+
         approved_for_step = False
-        if perm_check.valid and perm_check.needs_approval:
+        if force_approval:
             policy_ver_at_request = self._permissions.policy_version
             detail_payload = json.dumps(
                 {
                     "tool": tool_name,
-                    "operation": perm_check.operation,
-                    "path": perm_check.target_path,
+                    "operation": approval_op,
+                    "path": perm_check.target_path or str(effective_args.get("target") or effective_args.get("url") or ""),
                     "exists": perm_check.exists,
-                    "reason": perm_check.reason,
+                    "reason": approval_reason,
                 }
             )
             approval = self._tasks.request_approval(task_id, tool_name, detail_payload)
@@ -867,6 +873,16 @@ class TaskExecutor:
                         if isinstance(step_out_dict.get("path"), str):
                             step_out_dict.setdefault("created_path", step_out_dict["path"])
                             step_out_dict.setdefault("file_path", step_out_dict["path"])
+                        if step.tool_name == "browser_read_page":
+                            b_url = str(step_out_dict.get("url") or "")
+                            b_title = str(step_out_dict.get("title") or "")
+                            b_text = str(step_out_dict.get("text") or "")
+                            step_out_dict["formatted_source"] = f"Source: {b_title} ({b_url})\n{b_text}"
+                        elif step.tool_name == "browser_extract_links":
+                            links = step_out_dict.get("links") or []
+                            for idx, item in enumerate(links[:5], start=1):
+                                if isinstance(item, dict) and item.get("url"):
+                                    step_out_dict.setdefault(f"link_{idx}", str(item["url"]))
                         if step.tool_name in {"search_files_by_name", "search_files", "search_files_by_extension", "search_files_by_content"}:
                             matches = step_out_dict.get("matches") or []
                             for r in (step_out_dict.get("roots_searched") or []):

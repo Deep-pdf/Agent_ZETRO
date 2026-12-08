@@ -1,0 +1,418 @@
+"""Centralized Playwright browser tools registered in ZETRO's ToolRegistry.
+
+All AI providers (Ollama, Gemini, Groq, OpenAI) share these exact 16 tools.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+import time
+from typing import Any
+
+from browser.engine import (
+    BrowserEngine,
+    BrowserError,
+    BrowserSecurityError,
+    get_shared_browser_engine,
+)
+from browser.security import redact_browser_secrets, validate_browser_url
+from security.permissions import FileOperation
+from tools.registry import ToolParameter, ToolRegistry, ToolResult, ToolSpec
+
+
+def _resolve_engine(browser_engine: BrowserEngine | None) -> BrowserEngine:
+    return browser_engine if browser_engine is not None else get_shared_browser_engine()
+
+
+def _sanitize_output(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_browser_secrets(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_output(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_output(v) for v in value]
+    return value
+
+
+def _fail(exc: Exception) -> ToolResult:
+    return ToolResult(success=False, error=redact_browser_secrets(str(exc)))
+
+
+def register_browser_tools(
+    registry: ToolRegistry,
+    browser_engine: BrowserEngine | None = None,
+) -> None:
+    """Register all 16 validated browser automation tools in `registry`."""
+
+    def _engine() -> BrowserEngine:
+        return _resolve_engine(browser_engine)
+
+    def _tool_browser_open(
+        url: str = "",
+        headless: bool = True,
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            clean_url = validate_browser_url(url) if url.strip() else ""
+            data = _engine().open(headless=bool(headless), url=clean_url or None)
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_navigate(
+        url: str,
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            clean_url = validate_browser_url(url)
+            data = _engine().navigate(clean_url)
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_new_tab(
+        url: str = "",
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            clean_url = validate_browser_url(url) if url.strip() else ""
+            data = _engine().new_tab(url=clean_url or None)
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_close_tab(
+        tab_id: str = "",
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            tid = int(tab_id) if str(tab_id).strip().isdigit() else None
+            data = _engine().close_tab(tab_id=tid)
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_list_tabs(permission_manager: Any = None) -> ToolResult:
+        try:
+            data = _engine().list_tabs()
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_click(
+        target: str,
+        role: str = "",
+        exact: bool = False,
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            data = _engine().click(
+                selector_or_text=target,
+                role=role.strip() or None,
+                exact=bool(exact),
+            )
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_type(
+        target: str,
+        text: str,
+        clear_first: bool = True,
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            data = _engine().type_text(
+                selector_or_label=target,
+                text=text,
+                clear_first=bool(clear_first),
+            )
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_fill(
+        target: str,
+        value: str,
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            data = _engine().fill(selector_or_label=target, value=value)
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_press_key(
+        key: str,
+        target: str = "",
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            data = _engine().press_key(
+                key=key,
+                selector_or_label=target.strip() or None,
+            )
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_scroll(
+        direction: str = "down",
+        amount: int = 600,
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            data = _engine().scroll(direction=direction, amount=int(amount))
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_read_page(
+        max_chars: int = 8000,
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            data = _engine().read_page(max_chars=int(max_chars))
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_find_text(
+        query: str,
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            data = _engine().find_text(query=query)
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_extract_links(
+        max_links: int = 30,
+        filter_text: str = "",
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            data = _engine().extract_links(
+                max_links=int(max_links),
+                filter_text=filter_text.strip() or None,
+            )
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_take_screenshot(
+        output_path: str = "",
+        full_page: bool = False,
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            raw_path = str(output_path or "").strip()
+            if raw_path:
+                target_path = (
+                    permission_manager.validate_path(raw_path)
+                    if permission_manager is not None
+                    else Path(raw_path).resolve()
+                )
+            else:
+                shot_dir = Path(tempfile.gettempdir()) / "zetro_screenshots"
+                shot_dir.mkdir(parents=True, exist_ok=True)
+                target_path = shot_dir / f"zetro_browser_{int(time.time() * 1000)}.png"
+
+            data = _engine().take_screenshot(
+                output_path=str(target_path),
+                full_page=bool(full_page),
+            )
+            saved = str(data.get("screenshot_path", target_path))
+            return ToolResult(
+                success=True,
+                output=_sanitize_output(data),
+                files_changed=[saved],
+            )
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_go_back(permission_manager: Any = None) -> ToolResult:
+        try:
+            data = _engine().go_back()
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_go_forward(permission_manager: Any = None) -> ToolResult:
+        try:
+            data = _engine().go_forward()
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    specs = (
+        ToolSpec(
+            name="browser_open",
+            description="Launch or reuse the Chromium browser session and optionally open a URL.",
+            parameters=(
+                ToolParameter("url", str, required=False, description="Optional initial URL to open", default=""),
+                ToolParameter("headless", bool, required=False, description="Run headless (true) or visible window (false)", default=True),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_open,
+        ),
+        ToolSpec(
+            name="browser_navigate",
+            description="Navigate the active browser tab to a target URL.",
+            parameters=(
+                ToolParameter("url", str, required=True, description="Target http://, https://, or approved local file URL"),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_navigate,
+        ),
+        ToolSpec(
+            name="browser_new_tab",
+            description="Open a new browser tab, optionally navigating to a URL.",
+            parameters=(
+                ToolParameter("url", str, required=False, description="Optional URL for the new tab", default=""),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_new_tab,
+        ),
+        ToolSpec(
+            name="browser_close_tab",
+            description="Close a browser tab by tab_id (defaults to the active tab).",
+            parameters=(
+                ToolParameter("tab_id", str, required=False, description="Optional tab_id to close", default=""),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_close_tab,
+        ),
+        ToolSpec(
+            name="browser_list_tabs",
+            description="List all open browser tabs with tab_id, title, URL, and active flag.",
+            parameters=(),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_list_tabs,
+        ),
+        ToolSpec(
+            name="browser_click",
+            description="Click a page element using accessible role/text/label or a CSS selector.",
+            parameters=(
+                ToolParameter("target", str, required=True, description="Visible text, accessible label, or CSS selector"),
+                ToolParameter("role", str, required=False, description="Optional ARIA role (e.g. button, link)", default=""),
+                ToolParameter("exact", bool, required=False, description="Whether text match should be exact", default=False),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_click,
+        ),
+        ToolSpec(
+            name="browser_type",
+            description="Type text into an input field matched by label, placeholder, or CSS selector.",
+            parameters=(
+                ToolParameter("target", str, required=True, description="Field label, placeholder, or CSS selector"),
+                ToolParameter("text", str, required=True, description="Text to type"),
+                ToolParameter("clear_first", bool, required=False, description="Clear existing field text first", default=True),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_type,
+        ),
+        ToolSpec(
+            name="browser_fill",
+            description="Fill an input or textarea field with a value by label, placeholder, or CSS selector.",
+            parameters=(
+                ToolParameter("target", str, required=True, description="Field label, placeholder, or CSS selector"),
+                ToolParameter("value", str, required=True, description="Value to fill"),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_fill,
+        ),
+        ToolSpec(
+            name="browser_press_key",
+            description="Press a keyboard key (e.g. Enter, Tab, Escape) optionally targeting a field.",
+            parameters=(
+                ToolParameter("key", str, required=True, description="Key name such as Enter, Tab, ArrowDown"),
+                ToolParameter("target", str, required=False, description="Optional target element selector/label", default=""),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_press_key,
+        ),
+        ToolSpec(
+            name="browser_scroll",
+            description="Scroll the active page up, down, top, or bottom.",
+            parameters=(
+                ToolParameter("direction", str, required=False, description="Scroll direction: down, up, top, bottom", default="down"),
+                ToolParameter("amount", int, required=False, description="Scroll pixel amount for up/down", default=600),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_scroll,
+        ),
+        ToolSpec(
+            name="browser_read_page",
+            description="Read the visible text, title, and URL of the active browser page.",
+            parameters=(
+                ToolParameter("max_chars", int, required=False, description="Maximum characters to return", default=8000),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_read_page,
+        ),
+        ToolSpec(
+            name="browser_find_text",
+            description="Find matching text occurrences and snippets on the active browser page.",
+            parameters=(
+                ToolParameter("query", str, required=True, description="Text substring to search for on the page"),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_find_text,
+        ),
+        ToolSpec(
+            name="browser_extract_links",
+            description="Extract clickable hyperlinks (text and URL) from the active browser page.",
+            parameters=(
+                ToolParameter("max_links", int, required=False, description="Maximum number of links to return", default=30),
+                ToolParameter("filter_text", str, required=False, description="Optional filter matched against link text or URL", default=""),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_extract_links,
+        ),
+        ToolSpec(
+            name="browser_take_screenshot",
+            description="Capture a PNG screenshot of the active browser page.",
+            parameters=(
+                ToolParameter("output_path", str, required=False, description="Optional output PNG file path", default=""),
+                ToolParameter("full_page", bool, required=False, description="Capture full scrollable page", default=False),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_take_screenshot,
+        ),
+        ToolSpec(
+            name="browser_go_back",
+            description="Navigate backward in the active tab's history.",
+            parameters=(),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_go_back,
+        ),
+        ToolSpec(
+            name="browser_go_forward",
+            description="Navigate forward in the active tab's history.",
+            parameters=(),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_go_forward,
+        ),
+    )
+
+    for spec in specs:
+        registry.register(spec)
