@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import re
 import sqlite3
 import uuid
 
-from tasks.models import TaskApproval, TaskEvent, TaskRecord, TaskStatus
+from tasks.models import (
+    TaskApproval,
+    TaskEvent,
+    TaskMemoryRecord,
+    TaskPlan,
+    TaskRecord,
+    TaskStatus,
+)
 
 
 def utc_now_iso() -> str:
@@ -87,6 +95,31 @@ class SQLiteTaskRepository:
                     decision TEXT NOT NULL DEFAULT 'PENDING',
                     created_at TEXT NOT NULL,
                     decided_at TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS task_plans (
+                    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                    plan_json TEXT NOT NULL,
+                    checkpoint_step INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS task_memory (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    request TEXT NOT NULL,
+                    objective TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    result_summary TEXT NOT NULL DEFAULT '',
+                    file_refs_json TEXT NOT NULL DEFAULT '[]',
+                    user_corrections TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
                 )
                 """
             )
@@ -412,17 +445,118 @@ class SQLiteTaskRepository:
             conn.commit()
             return int(cur.rowcount)
 
+    def save_plan(self, plan: TaskPlan, checkpoint_step: int = 0) -> None:
+        """Persist or update the structured TaskPlan JSON and checkpoint step."""
+        now = utc_now_iso()
+        serialized = plan.model_dump_json()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO task_plans (task_id, plan_json, checkpoint_step, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    plan_json = excluded.plan_json,
+                    checkpoint_step = excluded.checkpoint_step,
+                    updated_at = excluded.updated_at
+                """,
+                (plan.task_id, serialized, int(checkpoint_step), now),
+            )
+            conn.commit()
+
+    def get_plan(self, task_id: str) -> tuple[TaskPlan, int] | None:
+        """Load persisted (TaskPlan, checkpoint_step) for `task_id`, if any."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT plan_json, checkpoint_step FROM task_plans WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            plan = TaskPlan.model_validate_json(row["plan_json"])
+            return plan, int(row["checkpoint_step"])
+
+    def save_task_memory(self, record: TaskMemoryRecord) -> TaskMemoryRecord:
+        """Persist a task memory entry (separate from permanent user_memories)."""
+        now = record.created_at or utc_now_iso()
+        refs_json = json.dumps(list(record.file_refs))
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO task_memory (
+                    task_id, request, objective, status, result_summary,
+                    file_refs_json, user_corrections, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.task_id,
+                    record.request,
+                    record.objective,
+                    record.status,
+                    record.result_summary,
+                    refs_json,
+                    record.user_corrections,
+                    now,
+                ),
+            )
+            conn.commit()
+            return TaskMemoryRecord(
+                id=int(cur.lastrowid),
+                task_id=record.task_id,
+                request=record.request,
+                objective=record.objective,
+                status=record.status,
+                result_summary=record.result_summary,
+                file_refs=list(record.file_refs),
+                user_corrections=record.user_corrections,
+                created_at=now,
+            )
+
+    def list_task_memories(self, limit: int = 20) -> list[TaskMemoryRecord]:
+        """Return recent task memory records ordered newest first."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM task_memory ORDER BY id DESC LIMIT ?",
+                (max(1, limit),),
+            ).fetchall()
+            out: list[TaskMemoryRecord] = []
+            for r in rows:
+                try:
+                    refs = json.loads(r["file_refs_json"] or "[]")
+                    if not isinstance(refs, list):
+                        refs = []
+                except json.JSONDecodeError:
+                    refs = []
+                out.append(
+                    TaskMemoryRecord(
+                        id=int(r["id"]),
+                        task_id=r["task_id"],
+                        request=r["request"],
+                        objective=r["objective"],
+                        status=r["status"],
+                        result_summary=r["result_summary"],
+                        file_refs=[str(x) for x in refs],
+                        user_corrections=r["user_corrections"] or "",
+                        created_at=r["created_at"],
+                    )
+                )
+            return out
+
     def recover_interrupted_tasks(self) -> int:
         """Mark tasks left active from a prior session as INTERRUPTED."""
         in_flight = (
-            TaskStatus.RUNNING,
+            TaskStatus.ANALYZING,
             TaskStatus.PLANNING,
+            TaskStatus.RUNNING,
+            TaskStatus.VERIFYING,
+            TaskStatus.RECOVERING,
             TaskStatus.WAITING_FOR_APPROVAL,
+            TaskStatus.WAITING_FOR_USER_INPUT,
         )
+        placeholders = ",".join("?" for _ in in_flight)
         now = utc_now_iso()
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id FROM tasks WHERE status IN (?, ?, ?)",
+                f"SELECT id FROM tasks WHERE status IN ({placeholders})",
                 in_flight,
             ).fetchall()
             for r in rows:

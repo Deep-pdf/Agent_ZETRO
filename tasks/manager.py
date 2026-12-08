@@ -6,7 +6,15 @@ from pathlib import Path
 import re
 from typing import Sequence
 
-from tasks.models import TaskApproval, TaskEvent, TaskRecord, TaskStatus
+from tasks.models import (
+    StepStatus,
+    TaskApproval,
+    TaskEvent,
+    TaskMemoryRecord,
+    TaskPlan,
+    TaskRecord,
+    TaskStatus,
+)
 from tasks.repository import SQLiteTaskRepository, utc_now_iso
 
 _CASUAL_PHRASES: frozenset[str] = frozenset(
@@ -61,6 +69,18 @@ _ACTION_STARTERS: tuple[str, ...] = (
     "test",
     "run",
     "open",
+    "move",
+    "copy",
+    "rename",
+    "organize",
+    "organise",
+    "delete",
+    "remove",
+    "edit",
+    "read",
+    "save",
+    "append",
+    "overwrite",
     "help me",
 )
 
@@ -92,6 +112,9 @@ def build_final_report(
     actions_performed: Sequence[str] = (),
     files_changed: Sequence[str] = (),
     warnings: Sequence[str] = (),
+    plan: TaskPlan | None = None,
+    verification_notes: Sequence[str] = (),
+    attention_items: Sequence[str] = (),
 ) -> str:
     """Build a structured, factual report for a finished/failed/cancelled task."""
     actions_block = (
@@ -112,10 +135,42 @@ def build_final_report(
     result_preview = task.final_result or "None"
     error_preview = task.error_details or "None"
 
+    results_lines: list[str] = []
+    ver_lines: list[str] = []
+    if plan is not None:
+        succeeded = [s for s in plan.steps if s.status == StepStatus.COMPLETED]
+        failed = [s for s in plan.steps if s.status == StepStatus.FAILED]
+        skipped = [s for s in plan.steps if s.status in (StepStatus.SKIPPED, StepStatus.CANCELLED)]
+        results_lines.append(
+            f"- Successful steps: {len(succeeded)}/{len(plan.steps)} | "
+            f"Failed: {len(failed)} | Skipped/Cancelled: {len(skipped)}"
+        )
+        for s in plan.steps:
+            detail = s.result_summary or s.error or s.status
+            results_lines.append(f"- Step {s.step_id} ({s.title}): [{s.status}] {detail}")
+        verified_ok = sum(1 for s in plan.steps if s.verification_status == "PASSED")
+        ver_lines.append(f"- Verified steps: {verified_ok}/{len(plan.steps)}")
+        ver_lines.append(f"- Failed operations: {len(failed)}")
+    else:
+        results_lines.append(result_preview)
+        ver_lines.append(f"- Failed operations: {1 if task.status == TaskStatus.FAILED else 0}")
+
+    for note in verification_notes:
+        ver_lines.append(f"- {note}")
+
+    if attention_items:
+        attn_block = "\n".join(f"- {a}" for a in attention_items)
+    else:
+        attn_block = "- None"
+
+    results_block = "\n".join(results_lines)
+    ver_block = "\n".join(ver_lines)
+
     return (
         f"ZETRO TASK REPORT // {task.id}\n"
         f"========================================\n"
         f"TITLE            : {task.title}\n"
+        f"TASK             : {plan.objective if plan else task.title}\n"
         f"STATUS           : {task.status}\n"
         f"SOURCE           : {task.source.upper()}\n"
         f"AI PROVIDER      : {task.provider or 'N/A'} ({task.model or 'N/A'})\n"
@@ -123,9 +178,12 @@ def build_final_report(
         f"COMPLETED AT     : {task.completed_at or 'N/A'}\n"
         f"----------------------------------------\n"
         f"ORIGINAL REQUEST:\n{task.original_request}\n\n"
+        f"RESULTS:\n{results_block}\n\n"
+        f"SUMMARY:\n{result_preview}\n\n"
         f"ACTIONS PERFORMED:\n{actions_block}\n\n"
         f"FILES CREATED/MODIFIED:\n{files_block}\n\n"
-        f"RESULTS:\n{result_preview}\n\n"
+        f"VERIFICATION:\n{ver_block}\n\n"
+        f"REQUIRING ATTENTION:\n{attn_block}\n\n"
         f"WARNINGS:\n{warnings_block}\n\n"
         f"ERRORS:\n{error_preview}\n"
     )
@@ -245,6 +303,18 @@ class TaskManager:
     def resolve_approval(self, approval_id: int, approved: bool) -> TaskApproval | None:
         return self._repo.resolve_approval(approval_id, approved=approved)
 
+    def save_plan(self, plan: TaskPlan, checkpoint_step: int = 0) -> None:
+        self._repo.save_plan(plan, checkpoint_step=checkpoint_step)
+
+    def get_plan(self, task_id: str) -> tuple[TaskPlan, int] | None:
+        return self._repo.get_plan(task_id)
+
+    def save_task_memory(self, record: TaskMemoryRecord) -> TaskMemoryRecord:
+        return self._repo.save_task_memory(record)
+
+    def list_task_memories(self, limit: int = 20) -> list[TaskMemoryRecord]:
+        return self._repo.list_task_memories(limit=limit)
+
     def complete_task(
         self,
         task_id: str,
@@ -254,6 +324,9 @@ class TaskManager:
         actions_performed: Sequence[str] = (),
         files_changed: Sequence[str] = (),
         warnings: Sequence[str] = (),
+        plan: TaskPlan | None = None,
+        verification_notes: Sequence[str] = (),
+        attention_items: Sequence[str] = (),
     ) -> TaskRecord | None:
         now = utc_now_iso()
         updated = self._repo.update_task_status(
@@ -274,6 +347,9 @@ class TaskManager:
             actions_performed=actions_performed,
             files_changed=files_changed,
             warnings=warnings,
+            plan=plan,
+            verification_notes=verification_notes,
+            attention_items=attention_items,
         )
         return self._repo.update_task_status(
             task_id=task_id,
@@ -292,6 +368,10 @@ class TaskManager:
         provider: str = "",
         model: str = "",
         actions_performed: Sequence[str] = (),
+        plan: TaskPlan | None = None,
+        warnings: Sequence[str] = (),
+        verification_notes: Sequence[str] = (),
+        attention_items: Sequence[str] = (),
     ) -> TaskRecord | None:
         now = utc_now_iso()
         updated = self._repo.update_task_status(
@@ -308,7 +388,14 @@ class TaskManager:
         )
         if updated is None:
             return None
-        report = build_final_report(updated, actions_performed=actions_performed)
+        report = build_final_report(
+            updated,
+            actions_performed=actions_performed,
+            warnings=warnings,
+            plan=plan,
+            verification_notes=verification_notes,
+            attention_items=attention_items,
+        )
         return self._repo.update_task_status(
             task_id=task_id,
             status=TaskStatus.FAILED,

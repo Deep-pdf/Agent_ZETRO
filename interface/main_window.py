@@ -131,17 +131,26 @@ class ZetroMainWindow(QMainWindow):
         if task_executor is not None:
             self._task_executor: TaskExecutor | None = task_executor
         elif task_manager is not None:
+            t_cfg = config_manager.to_task_settings() if config_manager is not None else None
             self._task_executor = TaskExecutor(
                 router=brain.router,
                 task_manager=task_manager,
                 tool_registry=create_default_registry(),
                 permission_manager=self._permission_manager,
                 memory_manager=brain.memory_manager,
+                max_steps=t_cfg.max_steps if t_cfg is not None else 12,
+                autonomous_planning_enabled=t_cfg.autonomous_planning_enabled if t_cfg is not None else True,
+                max_recovery_attempts=t_cfg.max_recovery_attempts if t_cfg is not None else 3,
+                max_execution_duration_s=t_cfg.max_execution_duration_s if t_cfg is not None else 300,
+                require_bulk_approval=t_cfg.require_bulk_approval if t_cfg is not None else True,
+                allow_safe_retries=t_cfg.allow_safe_retries if t_cfg is not None else True,
+                prefer_local_planning=t_cfg.prefer_local_planning if t_cfg is not None else True,
             )
         else:
             self._task_executor = None
         self._active_task_id: str | None = None
         self._active_cancel_event: threading.Event | None = None
+        self._active_pause_event: threading.Event | None = None
         self._stt = stt if stt is not None else LocalSTT(model_size=self._voice.stt_model)
         self._tts = tts if tts is not None else LocalTTS()
         self._recorder = (
@@ -808,7 +817,12 @@ class ZetroMainWindow(QMainWindow):
 
         self._execute_query(text, task_id=task_id)
 
-    def _execute_query(self, text: str, task_id: str | None = None) -> None:
+    def _execute_query(
+        self,
+        text: str,
+        task_id: str | None = None,
+        resume_from_checkpoint: bool = False,
+    ) -> None:
         if self._thread is not None:
             return
 
@@ -822,8 +836,10 @@ class ZetroMainWindow(QMainWindow):
         )
 
         cancel_event = threading.Event()
+        pause_event = threading.Event()
         self._active_task_id = task_id
         self._active_cancel_event = cancel_event
+        self._active_pause_event = pause_event
 
         thread = QThread(self)
         worker = ChatWorker(
@@ -832,6 +848,8 @@ class ZetroMainWindow(QMainWindow):
             task_manager=self._task_manager,
             task_id=task_id,
             cancel_event=cancel_event,
+            pause_event=pause_event,
+            resume_from_checkpoint=resume_from_checkpoint,
             task_executor=self._task_executor,
         )
         worker.moveToThread(thread)
@@ -852,9 +870,11 @@ class ZetroMainWindow(QMainWindow):
         worker.finished.connect(self._on_worker_finished, Qt.ConnectionType.QueuedConnection)
         worker.error.connect(self._on_worker_error, Qt.ConnectionType.QueuedConnection)
         worker.cancelled.connect(self._on_worker_cancelled, Qt.ConnectionType.QueuedConnection)
+        worker.paused.connect(self._on_worker_paused, Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(thread.quit)
         worker.error.connect(thread.quit)
         worker.cancelled.connect(thread.quit)
+        worker.paused.connect(thread.quit)
         thread.finished.connect(self._cleanup_worker)
 
         self._thread = thread
@@ -875,6 +895,14 @@ class ZetroMainWindow(QMainWindow):
         self.footer_center.setText(f"STATUS: TASK {task_id} CANCELLED")
         self.tasks_screen.refresh(select_task_id=task_id)
 
+    @Slot(str)
+    def _on_worker_paused(self, task_id: str) -> None:
+        self.terminal_screen.append_system_message(
+            f"Task {task_id} paused at safe checkpoint.", is_error=False
+        )
+        self.footer_center.setText(f"STATUS: TASK {task_id} PAUSED")
+        self.tasks_screen.refresh(select_task_id=task_id)
+
     def _on_manual_task_create(self, text: str) -> None:
         if self._task_manager is None:
             return
@@ -891,8 +919,12 @@ class ZetroMainWindow(QMainWindow):
     def _on_task_pause(self, task_id: str) -> None:
         if self._task_manager is None:
             return
+        if self._active_task_id == task_id and self._active_pause_event is not None:
+            self._active_pause_event.set()
+            self.footer_center.setText(f"STATUS: PAUSING TASK {task_id} AT NEXT STEP...")
+            return
         task = self._task_manager.get_task(task_id)
-        if task and task.status in (TaskStatus.QUEUED, TaskStatus.PLANNING, TaskStatus.RUNNING):
+        if task and task.status in TaskStatus.ACTIVE_SET:
             self._task_manager.pause_task(task_id)
             self.tasks_screen.refresh(select_task_id=task_id)
 
@@ -900,11 +932,22 @@ class ZetroMainWindow(QMainWindow):
         if self._task_manager is None:
             return
         task = self._task_manager.get_task(task_id)
-        if task and task.status == TaskStatus.PAUSED:
+        if task and task.status in (TaskStatus.PAUSED, TaskStatus.INTERRUPTED):
+            if (
+                task.status == TaskStatus.INTERRUPTED
+                and self._config_manager is not None
+                and not self._config_manager.to_task_settings().resume_interrupted_tasks
+            ):
+                self.footer_center.setText("STATUS: RESUME INTERRUPTED TASKS IS DISABLED IN SETTINGS")
+                return
             self._task_manager.resume_task(task_id)
             self.tasks_screen.refresh(select_task_id=task_id)
             if self._thread is None:
-                self._execute_query(task.original_request, task_id=task.id)
+                self._execute_query(
+                    task.original_request,
+                    task_id=task.id,
+                    resume_from_checkpoint=True,
+                )
 
     def _on_task_cancel(self, task_id: str) -> None:
         if self._task_manager is None:

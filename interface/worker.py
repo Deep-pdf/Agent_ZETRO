@@ -39,6 +39,7 @@ class ChatWorker(QObject):
     finished = Signal(object)
     error = Signal(str)
     cancelled = Signal(str)
+    paused = Signal(str)
     task_updated = Signal(str)
     approval_requested = Signal(str)
     disambiguation_requested = Signal(str, str, list)
@@ -51,6 +52,8 @@ class ChatWorker(QObject):
         task_id: str | None = None,
         cancel_event: threading.Event | None = None,
         task_executor: TaskExecutor | None = None,
+        pause_event: threading.Event | None = None,
+        resume_from_checkpoint: bool = False,
     ) -> None:
         super().__init__()
         self._brain = brain
@@ -58,6 +61,8 @@ class ChatWorker(QObject):
         self._task_manager = task_manager
         self._task_id = task_id
         self._cancel_event = cancel_event or threading.Event()
+        self._pause_event = pause_event or threading.Event()
+        self._resume_from_checkpoint = resume_from_checkpoint
         self._task_executor = task_executor
 
     def _is_cancelled(self) -> bool:
@@ -74,6 +79,8 @@ class ChatWorker(QObject):
                 task_id=tid,
                 request_text=self._message,
                 cancel_event=self._cancel_event,
+                pause_event=self._pause_event,
+                resume_from_checkpoint=self._resume_from_checkpoint,
                 on_update=self.task_updated.emit,
                 on_approval_requested=self.approval_requested.emit,
                 on_disambiguation_requested=lambda t, p, c: self.disambiguation_requested.emit(
@@ -82,6 +89,8 @@ class ChatWorker(QObject):
             )
             if outcome.status == TaskStatus.CANCELLED:
                 self.cancelled.emit(tid)
+            elif outcome.status == TaskStatus.PAUSED:
+                self.paused.emit(tid)
             elif outcome.status == TaskStatus.FAILED:
                 self.error.emit(outcome.error or "Task execution failed.")
             elif outcome.response is not None:

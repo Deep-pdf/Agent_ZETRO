@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Qt, QUrl, Signal
@@ -144,10 +145,14 @@ class TasksScreen(QWidget):
         self.detail_header.setObjectName("SectionBracket")
         detail_layout.addWidget(self.detail_header)
 
-        self.detail_meta = QLabel("STATUS: ---  |  PROVIDER: ---  |  ACTIVITY: ---")
+        self.detail_meta = QLabel("STATUS: ---  |  PROVIDER: ---  |  ELAPSED: --  |  ACTIVITY: ---")
         self.detail_meta.setObjectName("HeaderSubtitle")
         self.detail_meta.setWordWrap(True)
         detail_layout.addWidget(self.detail_meta)
+
+        self.live_status_badge = QLabel("STATUS: STANDBY")
+        self.live_status_badge.setObjectName("StatusWarn")
+        detail_layout.addWidget(self.live_status_badge)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
@@ -203,15 +208,18 @@ class TasksScreen(QWidget):
         self.approval_frame.setVisible(False)
         detail_layout.addWidget(self.approval_frame)
 
-        # Sub-view switcher: Timeline/Execution vs Final Report
+        # Sub-view switcher: Timeline/Execution vs Final Report vs Execution Plan
         sub_nav = QHBoxLayout()
         sub_nav.setSpacing(6)
         self.timeline_tab_btn = QPushButton("[ LIVE TIMELINE ]")
         self.timeline_tab_btn.clicked.connect(lambda: self.sub_stack.setCurrentIndex(0))
         self.report_tab_btn = QPushButton("[ FINAL REPORT ]")
         self.report_tab_btn.clicked.connect(lambda: self.sub_stack.setCurrentIndex(1))
+        self.plan_tab_btn = QPushButton("[ EXECUTION PLAN ]")
+        self.plan_tab_btn.clicked.connect(lambda: self.sub_stack.setCurrentIndex(2))
         sub_nav.addWidget(self.timeline_tab_btn)
         sub_nav.addWidget(self.report_tab_btn)
+        sub_nav.addWidget(self.plan_tab_btn)
         sub_nav.addStretch()
         detail_layout.addLayout(sub_nav)
 
@@ -224,8 +232,13 @@ class TasksScreen(QWidget):
         self.report_view.setReadOnly(True)
         self.report_view.setFrameShape(QFrame.Shape.NoFrame)
 
+        self.plan_view = QTextEdit()
+        self.plan_view.setReadOnly(True)
+        self.plan_view.setFrameShape(QFrame.Shape.NoFrame)
+
         self.sub_stack.addWidget(self.timeline_view)
         self.sub_stack.addWidget(self.report_view)
+        self.sub_stack.addWidget(self.plan_view)
         detail_layout.addWidget(self.sub_stack, stretch=1)
 
         splitter.addWidget(detail_panel)
@@ -427,10 +440,21 @@ class TasksScreen(QWidget):
             return
 
         self.detail_header.setText(f"{task.id} // {task.title}")
+        elapsed_txt = self._format_elapsed(task.started_at, task.completed_at)
         self.detail_meta.setText(
             f"STATUS: {task.status}  |  PROVIDER: {task.provider or 'N/A'} "
-            f"({task.model or 'N/A'})  |  ACTIVITY: {task.current_activity}"
+            f"({task.model or 'N/A'})  |  ELAPSED: {elapsed_txt}  |  ACTIVITY: {task.current_activity}"
         )
+        self.live_status_badge.setText(f"LIVE STATUS: {task.status}")
+        badge_obj = (
+            "StatusOk"
+            if task.status == TaskStatus.COMPLETED
+            else ("StatusErr" if task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED) else "StatusWarn")
+        )
+        if self.live_status_badge.objectName() != badge_obj:
+            self.live_status_badge.setObjectName(badge_obj)
+            self.live_status_badge.style().unpolish(self.live_status_badge)
+            self.live_status_badge.style().polish(self.live_status_badge)
 
         if task.progress_percent is None and task.status in TaskStatus.ACTIVE_SET:
             self.progress_bar.setRange(0, 0)  # Indeterminate: never fabricate percentages
@@ -441,12 +465,21 @@ class TasksScreen(QWidget):
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(0)
 
-        # Button enable states (honest about Phase 8 executor capabilities)
+        # Button enable states wired to Phase 22 cooperative pause/resume/cancel/retry
         is_active = task.status in TaskStatus.ACTIVE_SET
-        self.pause_button.setEnabled(False)
-        self.pause_button.setToolTip("Mid-execution pause is not supported in Phase 8.")
-        self.resume_button.setEnabled(False)
-        self.resume_button.setToolTip("Mid-execution resume is not supported in Phase 8.")
+        can_pause = task.status in (
+            TaskStatus.ANALYZING,
+            TaskStatus.PLANNING,
+            TaskStatus.RUNNING,
+            TaskStatus.VERIFYING,
+            TaskStatus.RECOVERING,
+        )
+        saved_plan_info = self._manager.get_plan(task.id)
+        can_resume = task.status in (TaskStatus.PAUSED, TaskStatus.INTERRUPTED) and saved_plan_info is not None
+        self.pause_button.setEnabled(can_pause)
+        self.pause_button.setToolTip("Pause task execution safely at the next step boundary.")
+        self.resume_button.setEnabled(can_resume)
+        self.resume_button.setToolTip("Resume paused or interrupted task from saved checkpoint.")
         self.cancel_button.setEnabled(is_active)
         self.retry_button.setEnabled(
             task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.INTERRUPTED)
@@ -486,6 +519,43 @@ class TasksScreen(QWidget):
             self.report_view.setPlainText(
                 f"Task {task.id} is currently {task.status}.\nFinal report will be generated when execution finishes."
             )
+
+        # Execution Plan view
+        if saved_plan_info is not None:
+            plan_obj, ckpt = saved_plan_info
+            plan_lines = [
+                f"OBJECTIVE : {plan_obj.objective}",
+                f"CHECKPOINT: Step {ckpt}/{len(plan_obj.steps)}",
+                "-" * 50,
+            ]
+            for s in plan_obj.steps:
+                deps = f" (deps: {s.dependencies})" if s.dependencies else ""
+                plan_lines.append(
+                    f"STEP {s.step_id}: {s.title}{deps}\n"
+                    f"  TOOL   : {s.tool_name} ({s.operation_type})\n"
+                    f"  STATUS : {s.status}  |  VERIFICATION: {s.verification_status}  |  ATTEMPTS: {s.attempts}\n"
+                    f"  RESULT : {s.result_summary or s.error or 'Pending'}"
+                )
+            self.plan_view.setPlainText("\n".join(plan_lines))
+        else:
+            self.plan_view.setPlainText("No structured execution plan recorded for this task.")
+
+    @staticmethod
+    def _format_elapsed(started_at: str | None, completed_at: str | None) -> str:
+        if not started_at:
+            return "--"
+        try:
+            start_dt = datetime.strptime(started_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            end_dt = (
+                datetime.strptime(completed_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                if completed_at
+                else datetime.now(timezone.utc)
+            )
+            secs = max(0, int((end_dt - start_dt).total_seconds()))
+            mins, rem = divmod(secs, 60)
+            return f"{mins:02d}:{rem:02d}"
+        except Exception:
+            return "--"
 
     def _on_search_clicked(self, *, use_cache: bool = True) -> None:
         query_text = self.search_input.text().strip()

@@ -21,7 +21,7 @@ import tempfile
 import threading
 from typing import Any, Callable
 
-from config.settings import BASE_DIR, Settings, VALID_PROVIDERS, get_settings
+from config.settings import BASE_DIR, Settings, TaskSettings, VALID_PROVIDERS, get_settings
 from interface.theme import ThemeConfig
 from security.credential_manager import CredentialManager, SecureStorageError, redact_secrets
 from security.permissions import PermissionMode
@@ -222,7 +222,7 @@ class ConfigManager:
                 "allowed_dirs": [str(d) for d in env_settings.allowed_dirs],
             },
             "theme": theme_defaults,
-            "tasks": {"max_steps": 5},
+            "tasks": asdict(TaskSettings()),
             "ui": {"window_width": 1240, "window_height": 800},
             "last_saved_at": "",
         }
@@ -479,6 +479,35 @@ class ConfigManager:
             dirs = tuple(Path(str(d)).expanduser().resolve() for d in raw_dirs if str(d).strip())
             return mode, (dirs if dirs else default_dirs)
 
+    def to_task_settings(self) -> TaskSettings:
+        defaults = TaskSettings()
+        with self._lock:
+            t = self._data.get("tasks", {})
+        return TaskSettings(
+            autonomous_planning_enabled=bool(
+                t.get("autonomous_planning_enabled", defaults.autonomous_planning_enabled)
+            ),
+            max_steps=max(1, min(20, int(t.get("max_steps", defaults.max_steps)))),
+            max_recovery_attempts=max(
+                0, min(5, int(t.get("max_recovery_attempts", defaults.max_recovery_attempts)))
+            ),
+            max_execution_duration_s=max(
+                10, int(t.get("max_execution_duration_s", defaults.max_execution_duration_s))
+            ),
+            require_bulk_approval=bool(
+                t.get("require_bulk_approval", defaults.require_bulk_approval)
+            ),
+            allow_safe_retries=bool(t.get("allow_safe_retries", defaults.allow_safe_retries)),
+            resume_interrupted_tasks=bool(
+                t.get("resume_interrupted_tasks", defaults.resume_interrupted_tasks)
+            ),
+            prefer_local_planning=bool(
+                t.get("prefer_local_planning", defaults.prefer_local_planning)
+            ),
+            task_log_level=str(t.get("task_log_level", defaults.task_log_level)).upper()
+            or "INFO",
+        )
+
     def to_ui_geometry(self) -> tuple[int, int]:
         with self._lock:
             ui = self._data.get("ui", {})
@@ -528,6 +557,7 @@ class ConfigManager:
         voice: VoiceSettings | None = None,
         permission_mode: str | None = None,
         allowed_dirs: tuple[Path, ...] | None = None,
+        task_settings: TaskSettings | None = None,
     ) -> None:
         """Persist Settings (and optional Theme/Voice/Permissions) atomically and notify listeners."""
         with self._lock:
@@ -555,6 +585,8 @@ class ConfigManager:
                     "mode": PermissionMode.normalize(permission_mode),
                     "allowed_dirs": [str(d) for d in allowed_dirs],
                 }
+            if task_settings is not None:
+                self._data["tasks"] = asdict(task_settings)
             self._write_atomic(self._data)
         self._notify_listeners()
 

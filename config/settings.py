@@ -33,6 +33,21 @@ def _parse_allowed_dirs(raw_value: str | None, default_dir: Path) -> tuple[Path,
 
 
 @dataclass(frozen=True)
+class TaskSettings:
+    """Persistent configuration for ZETRO's autonomous TaskPlanner & ExecutionEngine."""
+
+    autonomous_planning_enabled: bool = True
+    max_steps: int = 12
+    max_recovery_attempts: int = 3
+    max_execution_duration_s: int = 300
+    require_bulk_approval: bool = True
+    allow_safe_retries: bool = True
+    resume_interrupted_tasks: bool = True
+    prefer_local_planning: bool = True
+    task_log_level: str = "INFO"
+
+
+@dataclass(frozen=True)
 class Settings:
     """Immutable runtime configuration for ZETRO."""
 
