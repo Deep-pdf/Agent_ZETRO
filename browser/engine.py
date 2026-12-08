@@ -323,6 +323,160 @@ class BrowserEngine:
         else:
             self._animate_pointer_sync(page, self._pointer_x, self._pointer_y, state, label)
 
+    _GENERIC_SEARCH_TERMS: frozenset[str] = frozenset(
+        {"search", "searchbox", "search box", "search input", "search query", "search youtube", "query"}
+    )
+    _KNOWN_SEARCH_SELECTORS: tuple[str, ...] = (
+        "ytd-searchbox input#search",
+        "input[name='search_query']",
+        "input#search",
+        "textarea[name='q']",
+        "input[name='q']",
+        "input[type='search']",
+        "input[role='searchbox']",
+        "input[role='combobox']",
+    )
+
+    def _filter_visible_enabled_sync(
+        self,
+        loc: Any,
+        *,
+        require_enabled: bool = True,
+    ) -> list[int]:
+        try:
+            cnt = loc.count()
+        except Exception:
+            return []
+        valid: list[int] = []
+        for i in range(min(cnt, 10)):
+            item = loc.nth(i)
+            try:
+                if not item.is_visible():
+                    continue
+                if require_enabled and not item.is_enabled():
+                    continue
+                valid.append(i)
+            except Exception:
+                continue
+        return valid
+
+    def _inspect_elements_sync(self, page: Any) -> dict[str, Any]:
+        """Return structured metadata for visible interactive elements and best search selector."""
+        raw = page.evaluate(
+            """() => {
+              const isVis = (el) => {
+                const st = window.getComputedStyle(el);
+                if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              };
+              const getLabel = (el) => {
+                if (el.getAttribute('aria-label')) return el.getAttribute('aria-label').trim();
+                if (el.id) {
+                  const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                  if (lbl) return (lbl.innerText || '').trim();
+                }
+                const parentLbl = el.closest('label');
+                if (parentLbl) return (parentLbl.innerText || '').trim();
+                return '';
+              };
+              const buildSelector = (el) => {
+                const tag = el.tagName.toLowerCase();
+                if (el.id) return `${tag}#${CSS.escape(el.id)}`;
+                if (el.getAttribute('name')) return `${tag}[name="${el.getAttribute('name')}"]`;
+                if (el.getAttribute('aria-label')) return `${tag}[aria-label="${el.getAttribute('aria-label')}"]`;
+                if (el.getAttribute('placeholder')) return `${tag}[placeholder="${el.getAttribute('placeholder')}"]`;
+                return tag;
+              };
+              const nodes = Array.from(document.querySelectorAll(
+                'input, textarea, select, button, a[href], [role="searchbox"], [role="textbox"], [role="combobox"], [role="button"]'
+              ));
+              const items = [];
+              for (const el of nodes) {
+                if (items.length >= 60) break;
+                const vis = isVis(el);
+                if (!vis) continue;
+                const tag = el.tagName.toLowerCase();
+                const typeAttr = (el.getAttribute('type') || '').toLowerCase();
+                if (tag === 'input' && typeAttr === 'hidden') continue;
+                const label = getLabel(el);
+                const ph = (el.getAttribute('placeholder') || '').trim();
+                const role = (el.getAttribute('role') || (tag === 'button' ? 'button' : (tag === 'a' ? 'link' : (typeAttr === 'search' ? 'searchbox' : (tag === 'input' || tag === 'textarea' ? 'textbox' : tag))))).trim();
+                const accName = (label || el.innerText || el.getAttribute('title') || ph || '').trim().slice(0, 80);
+                items.push({
+                  tag,
+                  role,
+                  accessible_name: accName,
+                  label,
+                  placeholder: ph,
+                  element_type: typeAttr || tag,
+                  visible: true,
+                  enabled: !el.disabled,
+                  selector: buildSelector(el),
+                  name_attr: (el.getAttribute('name') || '').trim(),
+                  id_attr: (el.id || '').trim()
+                });
+              }
+              return { ready_state: document.readyState, elements: items };
+            }"""
+        )
+        elements = list((raw or {}).get("elements") or [])
+        search_candidates: list[dict[str, Any]] = []
+        for el in elements:
+            if not el.get("enabled", True):
+                continue
+            tag = str(el.get("tag", ""))
+            role = str(el.get("role", "")).lower()
+            el_type = str(el.get("element_type", "")).lower()
+            if tag not in {"input", "textarea"} and role not in {"searchbox", "combobox", "textbox"}:
+                continue
+            if el_type in {"checkbox", "radio", "submit", "button", "hidden", "file"}:
+                continue
+            blob = " ".join(
+                str(el.get(k, "")).lower()
+                for k in ("role", "accessible_name", "label", "placeholder", "name_attr", "id_attr", "selector")
+            )
+            score = 0
+            if role in {"searchbox", "combobox"} or el_type == "search":
+                score += 4
+            if any(tok in blob for tok in ("search", "search_query", "query", "q")):
+                score += 3
+            if score > 0:
+                search_candidates.append({**el, "_score": score})
+
+        search_candidates.sort(key=lambda c: c.get("_score", 0), reverse=True)
+        for c in search_candidates:
+            c.pop("_score", None)
+        best_search = search_candidates[0]["selector"] if search_candidates else ""
+        return {
+            "url": redact_browser_secrets(page.url),
+            "title": page.title() or "",
+            "ready_state": str((raw or {}).get("ready_state", "")),
+            "element_count": len(elements),
+            "elements": elements,
+            "search_selector": best_search,
+            "search_candidates": search_candidates,
+        }
+
+    def inspect_page(self) -> dict[str, Any]:
+        def _op() -> dict[str, Any]:
+            page = self._active_page_sync()
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=3000)
+            except Exception:
+                pass
+            info = self._inspect_elements_sync(page)
+            # Dynamic SPA/WebComponents (e.g. YouTube) may mount searchbox shortly after domcontentloaded
+            for _ in range(3):
+                if info.get("search_selector"):
+                    break
+                page.wait_for_timeout(550)
+                info = self._inspect_elements_sync(page)
+            self._last_action = f"Inspected {info['element_count']} visible elements"
+            return info
+
+        return self._run_on_worker(_op)
+
     def _locate_element_sync(
         self,
         page: Any,
@@ -332,56 +486,139 @@ class BrowserEngine:
         role: str = "",
         exact: bool = False,
     ) -> Any:
-        """Intelligent element resolution: role -> label -> placeholder -> text -> CSS."""
+        """Robust element resolution: role -> label -> placeholder -> CSS/page selectors -> visible inspection."""
         target = (query or "").strip()
         if not target:
             raise BrowserError("Element selector or text cannot be empty.")
 
-        candidates: list[tuple[str, Any]] = []
+        low_target = target.lower()
+        is_generic_search = low_target in self._GENERIC_SEARCH_TERMS
+        is_input_kind = kind in {"input", "type", "fill"}
+        looks_css = any(ch in target for ch in ("#", ".", "[", "=", ">", ":")) or target in {
+            "input",
+            "textarea",
+            "button",
+            "a",
+            "select",
+        }
 
+        candidates: list[tuple[str, Any]] = []
         if role and role.strip():
             candidates.append((f"role={role}", page.get_by_role(role.strip(), name=target, exact=exact)))
 
-        if kind in {"input", "type", "fill"}:
+        if is_input_kind:
+            # A. Accessible role and name
+            for r_name in ("searchbox", "textbox", "combobox"):
+                candidates.append((f"role={r_name}", page.get_by_role(r_name, name=target, exact=exact)))
+                if is_generic_search:
+                    for alias in ("Search", "Search YouTube", "Search query"):
+                        if alias.lower() != low_target:
+                            candidates.append((f"role={r_name}[{alias}]", page.get_by_role(r_name, name=alias, exact=False)))
+            # B. Accessible labels
             candidates.append(("label", page.get_by_label(target, exact=exact)))
+            if is_generic_search:
+                for alias in ("Search", "Search YouTube", "Search query"):
+                    if alias.lower() != low_target:
+                        candidates.append((f"label[{alias}]", page.get_by_label(alias, exact=False)))
+            # C. Placeholder attributes
             candidates.append(("placeholder", page.get_by_placeholder(target, exact=exact)))
-            candidates.append(("role=textbox", page.get_by_role("textbox", name=target, exact=exact)))
+            if is_generic_search:
+                for alias in ("Search", "Search YouTube", "Search query"):
+                    if alias.lower() != low_target:
+                        candidates.append((f"placeholder[{alias}]", page.get_by_placeholder(alias, exact=False)))
+            # D. CSS / known search selectors
+            if looks_css:
+                candidates.insert(0, ("css", page.locator(target)))
+            if is_generic_search:
+                for sel in self._KNOWN_SEARCH_SELECTORS:
+                    candidates.append((f"known_css:{sel}", page.locator(sel)))
         else:
+            if looks_css:
+                candidates.append(("css", page.locator(target)))
             candidates.append(("role=button", page.get_by_role("button", name=target, exact=exact)))
             candidates.append(("role=link", page.get_by_role("link", name=target, exact=exact)))
+            candidates.append(("role=searchbox", page.get_by_role("searchbox", name=target, exact=exact)))
+            candidates.append(("role=combobox", page.get_by_role("combobox", name=target, exact=exact)))
+            candidates.append(("role=textbox", page.get_by_role("textbox", name=target, exact=exact)))
             candidates.append(("text", page.get_by_text(target, exact=exact)))
+            if is_generic_search:
+                for sel in self._KNOWN_SEARCH_SELECTORS:
+                    candidates.append((f"known_css:{sel}", page.locator(sel)))
 
-        # CSS / attribute selector fallback
-        looks_css = any(ch in target for ch in ("#", ".", "[", "=", ">", ":")) or target in {"input", "textarea", "button", "a", "select"}
-        if looks_css:
-            candidates.insert(0, ("css", page.locator(target)))
-        else:
+        if not looks_css and not any(s == "css" for s, _ in candidates):
             candidates.append(("css", page.locator(target)))
 
         for strategy, loc in candidates:
-            try:
-                cnt = loc.count()
-            except Exception:
-                continue
-            if cnt == 1:
-                return loc.first
-            if cnt > 1:
-                if exact or strategy == "css":
-                    # If CSS matched multiple, pick first visible if unambiguous or report ambiguity
-                    visible_indices = []
-                    for i in range(min(cnt, 5)):
-                        try:
-                            if loc.nth(i).is_visible():
-                                visible_indices.append(i)
-                        except Exception:
-                            pass
-                    if len(visible_indices) == 1:
-                        return loc.nth(visible_indices[0])
+            vis_indices = self._filter_visible_enabled_sync(loc, require_enabled=True)
+            if len(vis_indices) == 1:
+                return loc.nth(vis_indices[0])
+            if len(vis_indices) > 1:
+                # For generic search fallback or multi-selector CSS, check if first visible input is focused/unique
+                if strategy.startswith("known_css:"):
+                    return loc.nth(vis_indices[0])
                 raise BrowserError(
-                    f"Ambiguous element '{target}' ({cnt} matches via {strategy}). Provide a more specific label, role, or selector."
+                    f"Ambiguous element '{target}' ({len(vis_indices)} visible matches via {strategy}). Provide a more specific label, role, or selector."
+                )
+
+        # E. Inspect visible input elements and determine best candidate when looking for a search input
+        if is_input_kind and is_generic_search:
+            insp = self._inspect_elements_sync(page)
+            search_cands = insp.get("search_candidates") or []
+            if len(search_cands) == 1:
+                sel = search_cands[0]["selector"]
+                loc = page.locator(sel)
+                vis = self._filter_visible_enabled_sync(loc, require_enabled=True)
+                if len(vis) >= 1:
+                    return loc.nth(vis[0])
+            elif len(search_cands) > 1:
+                raise BrowserError(
+                    f"Ambiguous search inputs ({len(search_cands)} candidates): "
+                    + ", ".join(c["selector"] for c in search_cands[:4])
                 )
 
         raise BrowserError(f"Element not found: '{target}'.")
+
+    def _locate_with_recovery_sync(
+        self,
+        page: Any,
+        query: str,
+        *,
+        kind: str = "click",
+        role: str = "",
+        exact: bool = False,
+        max_retries: int = 2,
+    ) -> Any:
+        """Locate an element with bounded recovery: screenshot + inspect + brief wait + retry."""
+        last_exc: Exception | None = None
+        for attempt in range(max_retries + 1):
+            try:
+                return self._locate_element_sync(page, query, kind=kind, role=role, exact=exact)
+            except BrowserError as exc:
+                last_exc = exc
+                if "Ambiguous element" in str(exc) or attempt >= max_retries:
+                    break
+                # Recovery step: capture URL, diagnostic screenshot, inspect, wait briefly
+                try:
+                    import tempfile
+                    shot_dir = Path(tempfile.gettempdir()) / "zetro_screenshots"
+                    shot_dir.mkdir(parents=True, exist_ok=True)
+                    diag_shot = shot_dir / "recovery_diag.png"
+                    page.screenshot(path=str(diag_shot))
+                    self._last_screenshot_path = str(diag_shot)
+                except Exception:
+                    pass
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=1500)
+                except Exception:
+                    pass
+                page.wait_for_timeout(450)
+
+        try:
+            insp = self._inspect_elements_sync(page)
+            diag = f" (url={insp.get('url', '')}, visible_elements={insp.get('element_count', 0)}, screenshot={self._last_screenshot_path or 'none'})"
+        except Exception:
+            diag = ""
+        raise BrowserError(f"{last_exc}{diag}")
 
     def status_snapshot(self) -> BrowserStatusSnapshot:
         if self._worker_thread is None or not self._worker_thread.is_alive():
@@ -582,7 +819,7 @@ class BrowserEngine:
 
         def _op() -> dict[str, Any]:
             page = self._active_page_sync()
-            loc = self._locate_element_sync(page, selector_or_text, kind="click", role=role, exact=exact)
+            loc = self._locate_with_recovery_sync(page, selector_or_text, kind="click", role=role, exact=exact)
             self._animate_locator_sync(page, loc, "clicking", f"CLICK: {selector_or_text[:18]}")
             loc.click()
             try:
@@ -599,24 +836,66 @@ class BrowserEngine:
 
         return self._run_on_worker(_op)
 
-    def type_text(self, selector_or_label: str, text: str, clear_first: bool = True) -> dict[str, Any]:
+    def type_text(
+        self,
+        selector_or_label: str | None,
+        text: str,
+        clear_first: bool = False,
+    ) -> dict[str, Any]:
+        target_str = (selector_or_label or "").strip()
+
         def _op() -> dict[str, Any]:
             page = self._active_page_sync()
-            loc = self._locate_element_sync(page, selector_or_label, kind="type")
-            self._animate_locator_sync(page, loc, "typing", f"TYPE: {selector_or_label[:18]}")
-            if clear_first:
-                loc.fill("")
-            loc.type(text)
-            self._last_action = f"Typed into '{selector_or_label}'"
+            if target_str:
+                loc = self._locate_with_recovery_sync(page, target_str, kind="type")
+                self._animate_locator_sync(page, loc, "typing", f"TYPE: {target_str[:18]}")
+                loc.click()
+                if clear_first:
+                    loc.fill("")
+                loc.type(text)
+                used = target_str
+            else:
+                # Type into the currently focused, validated input element
+                focused_info = page.evaluate(
+                    """() => {
+                      const el = document.activeElement;
+                      if (!el) return null;
+                      const tag = el.tagName.toLowerCase();
+                      const role = (el.getAttribute('role') || '').toLowerCase();
+                      const editable = tag === 'input' || tag === 'textarea' || el.isContentEditable || ['textbox', 'searchbox', 'combobox'].includes(role);
+                      if (!editable || el.disabled) return null;
+                      const r = el.getBoundingClientRect();
+                      return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height, tag };
+                    }"""
+                )
+                if not focused_info:
+                    raise BrowserError(
+                        "No focused input element. Click or focus an input field before calling browser_type without a target."
+                    )
+                self._animate_pointer_sync(
+                    page,
+                    float(focused_info["x"]),
+                    float(focused_info["y"]),
+                    "typing",
+                    "TYPING",
+                    box=focused_info,
+                )
+                if clear_first:
+                    page.keyboard.press("Control+A")
+                    page.keyboard.press("Backspace")
+                page.keyboard.type(text)
+                used = f"focused:{focused_info['tag']}"
+
+            self._last_action = f"Typed into '{used}'"
             self._animate_pointer_sync(page, self._pointer_x, self._pointer_y, "idle", "READY")
-            return {"typed_into": selector_or_label, "length": len(text)}
+            return {"typed_into": used, "length": len(text)}
 
         return self._run_on_worker(_op)
 
     def fill(self, selector_or_label: str, value: str) -> dict[str, Any]:
         def _op() -> dict[str, Any]:
             page = self._active_page_sync()
-            loc = self._locate_element_sync(page, selector_or_label, kind="fill")
+            loc = self._locate_with_recovery_sync(page, selector_or_label, kind="fill")
             self._animate_locator_sync(page, loc, "typing", f"FILL: {selector_or_label[:18]}")
             loc.fill(value)
             self._last_action = f"Filled '{selector_or_label}'"
@@ -626,18 +905,29 @@ class BrowserEngine:
         return self._run_on_worker(_op)
 
     def press_key(self, key: str, selector_or_label: str | None = "") -> dict[str, Any]:
+        norm_key = "Enter" if (key or "").strip().lower() == "enter" else (key or "").strip()
+        if not norm_key:
+            raise BrowserError("Key name cannot be empty.")
+
         def _op() -> dict[str, Any]:
             page = self._active_page_sync()
             if selector_or_label and selector_or_label.strip():
-                loc = self._locate_element_sync(page, selector_or_label, kind="input")
-                loc.press(key)
+                loc = self._locate_with_recovery_sync(page, selector_or_label, kind="input")
+                loc.press(norm_key)
             else:
-                page.keyboard.press(key)
+                page.keyboard.press(norm_key)
+            if norm_key in {"Enter", "Return"}:
+                page.wait_for_timeout(300)
             try:
-                page.wait_for_load_state("domcontentloaded", timeout=2000)
+                page.wait_for_load_state("domcontentloaded", timeout=4000)
             except Exception:
                 pass
-            return {"pressed": key, "url": redact_browser_secrets(page.url)}
+            self._last_action = f"Pressed key '{norm_key}'"
+            return {
+                "pressed": norm_key,
+                "url": redact_browser_secrets(page.url),
+                "title": page.title() or "",
+            }
 
         return self._run_on_worker(_op)
 

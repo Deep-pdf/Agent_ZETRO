@@ -262,13 +262,14 @@ def test_multi_step_site_search_planner_and_execution(local_search_site: str, tm
         assert google_plan.plan is not None
         assert google_plan.plan.steps[0].tool_name == "browser_open"
         assert google_plan.plan.steps[0].arguments["headless"] is False
-        assert any(s.tool_name == "browser_fill" for s in google_plan.plan.steps)
+        assert any(s.tool_name == "browser_inspect" for s in google_plan.plan.steps)
+        assert any(s.tool_name == "browser_click" for s in google_plan.plan.steps)
+        assert any(s.tool_name == "browser_type" for s in google_plan.plan.steps)
         assert any(s.tool_name == "browser_extract_links" for s in google_plan.plan.steps)
 
         # 2. Execute sequential search workflow against local_search_site (approving Enter key cleanly)
         plan = google_plan.plan
         plan.steps[0].arguments = {"url": f"{local_search_site}/index.html", "headless": True}
-        plan.steps[2].arguments = {"target": "Search Query", "value": "Python programming tutorials"}
 
         def _auto_approve(tid: str) -> None:
             for app in tasks.list_approvals(tid):

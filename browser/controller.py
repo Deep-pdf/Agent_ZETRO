@@ -67,11 +67,15 @@ class BrowserController:
     def type_text(
         self,
         text: str,
-        target: str = "input, textarea, [role='combobox'], [role='searchbox']",
+        target: str | None = "",
         *,
-        clear_first: bool = True,
+        clear_first: bool = False,
     ) -> dict[str, Any]:
-        return self._engine.type_text(selector_or_label=target, text=text, clear_first=clear_first)
+        return self._engine.type_text(
+            selector_or_label=target or "",
+            text=text,
+            clear_first=clear_first,
+        )
 
     def press_key(self, key: str, target: str = "") -> dict[str, Any]:
         return self._engine.press_key(key=key, selector_or_label=target)
@@ -81,6 +85,9 @@ class BrowserController:
 
     def read_page(self, max_chars: int = 8000) -> dict[str, Any]:
         return self._engine.read_page(max_chars=max_chars)
+
+    def inspect_page(self) -> dict[str, Any]:
+        return self._engine.inspect_page()
 
     def get_page_title(self) -> str:
         return self._engine.get_page_title()

@@ -49,12 +49,13 @@ def register_browser_tools(
         return _resolve_engine(browser_engine)
 
     def _tool_browser_open(
-        url: str = "",
+        url: str | None = "",
         headless: bool = False,
         permission_manager: Any = None,
     ) -> ToolResult:
         try:
-            clean_url = validate_browser_url(url) if url.strip() else ""
+            raw_url = (url or "").strip()
+            clean_url = validate_browser_url(raw_url) if raw_url else ""
             data = _engine().open(headless=bool(headless), url=clean_url)
             return ToolResult(success=True, output=_sanitize_output(data))
         except (BrowserError, BrowserSecurityError, Exception) as exc:
@@ -65,29 +66,31 @@ def register_browser_tools(
         permission_manager: Any = None,
     ) -> ToolResult:
         try:
-            clean_url = validate_browser_url(url)
+            clean_url = validate_browser_url((url or "").strip())
             data = _engine().navigate(clean_url)
             return ToolResult(success=True, output=_sanitize_output(data))
         except (BrowserError, BrowserSecurityError, Exception) as exc:
             return _fail(exc)
 
     def _tool_browser_new_tab(
-        url: str = "",
+        url: str | None = "",
         permission_manager: Any = None,
     ) -> ToolResult:
         try:
-            clean_url = validate_browser_url(url) if url.strip() else ""
+            raw_url = (url or "").strip()
+            clean_url = validate_browser_url(raw_url) if raw_url else ""
             data = _engine().new_tab(url=clean_url)
             return ToolResult(success=True, output=_sanitize_output(data))
         except (BrowserError, BrowserSecurityError, Exception) as exc:
             return _fail(exc)
 
     def _tool_browser_close_tab(
-        tab_id: str = "",
+        tab_id: str | None = "",
         permission_manager: Any = None,
     ) -> ToolResult:
         try:
-            tid = int(tab_id) if str(tab_id).strip().isdigit() else None
+            raw_tid = str(tab_id or "").strip()
+            tid = int(raw_tid) if raw_tid.isdigit() else None
             data = _engine().close_tab(tab_id=tid)
             return ToolResult(success=True, output=_sanitize_output(data))
         except (BrowserError, BrowserSecurityError, Exception) as exc:
@@ -102,14 +105,14 @@ def register_browser_tools(
 
     def _tool_browser_click(
         target: str,
-        role: str = "",
+        role: str | None = "",
         exact: bool = False,
         permission_manager: Any = None,
     ) -> ToolResult:
         try:
             data = _engine().click(
-                selector_or_text=target,
-                role=role.strip() or None,
+                selector_or_text=target or "",
+                role=(role or "").strip(),
                 exact=bool(exact),
             )
             return ToolResult(success=True, output=_sanitize_output(data))
@@ -117,14 +120,14 @@ def register_browser_tools(
             return _fail(exc)
 
     def _tool_browser_type(
-        target: str,
         text: str,
-        clear_first: bool = True,
+        target: str | None = "",
+        clear_first: bool = False,
         permission_manager: Any = None,
     ) -> ToolResult:
         try:
             data = _engine().type_text(
-                selector_or_label=target,
+                selector_or_label=(target or "").strip(),
                 text=text,
                 clear_first=bool(clear_first),
             )
@@ -138,20 +141,20 @@ def register_browser_tools(
         permission_manager: Any = None,
     ) -> ToolResult:
         try:
-            data = _engine().fill(selector_or_label=target, value=value)
+            data = _engine().fill(selector_or_label=(target or "").strip(), value=value)
             return ToolResult(success=True, output=_sanitize_output(data))
         except (BrowserError, BrowserSecurityError, Exception) as exc:
             return _fail(exc)
 
     def _tool_browser_press_key(
         key: str,
-        target: str = "",
+        target: str | None = "",
         permission_manager: Any = None,
     ) -> ToolResult:
         try:
             data = _engine().press_key(
-                key=key,
-                selector_or_label=target.strip() or None,
+                key=key or "",
+                selector_or_label=(target or "").strip(),
             )
             return ToolResult(success=True, output=_sanitize_output(data))
         except (BrowserError, BrowserSecurityError, Exception) as exc:
@@ -174,6 +177,13 @@ def register_browser_tools(
     ) -> ToolResult:
         try:
             data = _engine().read_page(max_chars=int(max_chars))
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_inspect(permission_manager: Any = None) -> ToolResult:
+        try:
+            data = _engine().inspect_page()
             return ToolResult(success=True, output=_sanitize_output(data))
         except (BrowserError, BrowserSecurityError, Exception) as exc:
             return _fail(exc)
@@ -350,11 +360,11 @@ def register_browser_tools(
         ),
         ToolSpec(
             name="browser_type",
-            description="Type text into an input field matched by label, placeholder, or CSS selector.",
+            description="Type text into the currently focused input (after browser_click) or an optional target field.",
             parameters=(
-                ToolParameter("target", str, required=True, description="Field label, placeholder, or CSS selector"),
                 ToolParameter("text", str, required=True, description="Text to type"),
-                ToolParameter("clear_first", bool, required=False, description="Clear existing field text first", default=True),
+                ToolParameter("target", str, required=False, description="Optional field label, placeholder, or CSS selector", default=""),
+                ToolParameter("clear_first", bool, required=False, description="Clear existing field text first", default=False),
             ),
             operation_type=FileOperation.NONE,
             path_arg_name=None,
@@ -402,6 +412,14 @@ def register_browser_tools(
             operation_type=FileOperation.NONE,
             path_arg_name=None,
             handler=_tool_browser_read_page,
+        ),
+        ToolSpec(
+            name="browser_inspect",
+            description="Inspect visible interactive elements (roles, labels, placeholders, selectors) and identify search inputs.",
+            parameters=(),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_inspect,
         ),
         ToolSpec(
             name="browser_find_text",
