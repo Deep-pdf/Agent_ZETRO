@@ -15,7 +15,7 @@ from browser.screenshot import ScreenshotArtifact, ScreenshotEngine
 from providers.base_provider import BaseProvider, ChatMessage, ImageAttachment, ProviderError
 
 VALID_VISUAL_ACTIONS: frozenset[str] = frozenset(
-    {"CLICK", "TYPE", "FILL", "PRESS_KEY", "SCROLL", "PLAY_MEDIA", "WAIT", "DONE", "LOGIN_REQUIRED", "NONE"}
+    {"CLICK", "TYPE", "FILL", "PRESS_KEY", "SCROLL", "NAVIGATE", "PLAY_MEDIA", "WAIT", "DONE", "LOGIN_REQUIRED", "NONE"}
 )
 
 
@@ -182,14 +182,16 @@ class VisualReasoningEngine:
             '  "bounding_box": [x0, y0, x1, y1],\n'
             '  "center_coordinates": [cx, cy],\n'
             '  "confidence": 0.0_to_1.0,\n'
-            '  "intended_action": "<CLICK|TYPE|FILL|PRESS_KEY|SCROLL|PLAY_MEDIA|WAIT|DONE|LOGIN_REQUIRED|NONE>",\n'
-            '  "action_text": "<text to type or key to press if applicable>",\n'
+            '  "intended_action": "<CLICK|TYPE|FILL|PRESS_KEY|SCROLL|NAVIGATE|PLAY_MEDIA|WAIT|DONE|LOGIN_REQUIRED|NONE>",\n'
+            '  "action_text": "<URL for NAVIGATE, text to type for TYPE/FILL, or key for PRESS_KEY>",\n'
             '  "reason": "<why this target/action advances the task>",\n'
             '  "expected_result": "<what should change after this action>",\n'
             '  "needs_reobserve": true\n'
             "Rules:\n"
             "- ALL coordinates MUST be normalized floats between 0.0 and 1.0 relative to the attached image.\n"
-            "- Do NOT fabricate UI elements that are not visible in the screenshot."
+            "- Do NOT fabricate UI elements that are not visible in the screenshot.\n"
+            "- If the current page is blank (about:blank) or not on the target website yet, return intended_action='NAVIGATE' with action_text set to the full https:// URL.\n"
+            "- For CLICK, TYPE, or FILL, always set identified_target to a non-empty description of the UI element."
         )
         user_prompt = (
             f"Task Objective: {task_objective}\n"
@@ -258,15 +260,25 @@ class VisualReasoningEngine:
             )
 
         if decision.intended_action in {"CLICK", "TYPE", "FILL"} and not decision.identified_target.strip():
-            return VisualReasoningOutcome(
-                success=False,
-                decision=decision,
-                provider_name=resp.provider,
-                model_name=resp.model,
-                duration_ms=dur_ms,
-                error="Rejected visual action with missing identified_target.",
-                image_sent=True,
+            fallback_target = (
+                decision.visible_text.strip()
+                or decision.dom_selector.strip()
+                or (decision.target_type.strip() if decision.target_type.strip() not in ("", "none") else "")
             )
+            if not fallback_target and decision.intended_action == "CLICK" and decision.center_coordinates != [0.5, 0.5]:
+                fallback_target = f"viewport target ({decision.center_coordinates[0]:.2f}, {decision.center_coordinates[1]:.2f})"
+            if fallback_target:
+                decision = decision.model_copy(update={"identified_target": fallback_target})
+            else:
+                return VisualReasoningOutcome(
+                    success=False,
+                    decision=decision,
+                    provider_name=resp.provider,
+                    model_name=resp.model,
+                    duration_ms=dur_ms,
+                    error="Rejected visual action with missing identified_target.",
+                    image_sent=True,
+                )
 
         if decision.intended_action in {"CLICK", "TYPE", "FILL"} and decision.confidence < self._confidence_threshold:
             return VisualReasoningOutcome(
@@ -394,6 +406,14 @@ def run_visual_step_loop(
             engine.press_key(dec.action_text or "Enter")
         elif dec.intended_action == "SCROLL":
             engine.scroll(direction="down", amount=550)
+        elif dec.intended_action == "NAVIGATE":
+            from browser.security import validate_browser_url
+
+            raw_nav = (dec.action_text or dec.identified_target or "").strip()
+            clean_nav = validate_browser_url(raw_nav)
+            engine.navigate(clean_nav)
+        elif dec.intended_action == "WAIT":
+            time.sleep(1.2)
         elif dec.intended_action == "PLAY_MEDIA":
             engine.play_media(timeout_ms=5000)
 

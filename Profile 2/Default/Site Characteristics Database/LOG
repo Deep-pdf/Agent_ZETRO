@@ -1,2 +1,3 @@
-2026/12/08-18:07:45.967 3bfc Creating DB C:\Users\Deep\Documents\Test Files\Agent_ZETRO\Profile 2\Default\Site Characteristics Database since it was missing.
-2026/12/08-18:07:45.989 3bfc Reusing MANIFEST C:\Users\Deep\Documents\Test Files\Agent_ZETRO\Profile 2\Default\Site Characteristics Database/MANIFEST-000001
+2026/12/08-18:13:28.156 472c Reusing MANIFEST C:\Users\Deep\Documents\Test Files\Agent_ZETRO\Profile 2\Default\Site Characteristics Database/MANIFEST-000001
+2026/12/08-18:13:28.157 472c Recovering log #3
+2026/12/08-18:13:28.157 472c Reusing old log C:\Users\Deep\Documents\Test Files\Agent_ZETRO\Profile 2\Default\Site Characteristics Database/000003.log 

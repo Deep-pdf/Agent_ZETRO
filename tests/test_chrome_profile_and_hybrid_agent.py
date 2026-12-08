@@ -192,9 +192,86 @@ def test_task_planner_routes_general_browser_task_to_hybrid_agent(tmp_path: Path
     assert planned.plan is not None
     tool_names = [s.tool_name for s in planned.plan.steps]
     assert tool_names == ["browser_open", "browser_hybrid_agent"]
-    assert planned.plan.steps[0].arguments.get("url") == ""
+    assert planned.plan.steps[0].arguments.get("url") == "https://mail.google.com"
     assert planned.plan.steps[0].arguments.get("headless") is False
     assert "Gmail" in planned.plan.steps[1].arguments.get("objective", "")
+
+
+def test_task_planner_uses_model_to_decompose_general_browser_tasks(tmp_path: Path) -> None:
+    registry = create_default_registry()
+    perms = PermissionManager(allowed_dirs=(tmp_path,), mode=PermissionMode.FULL_CONTROL, base_dir=tmp_path)
+    model_called = False
+
+    class _DecomposeProvider:
+        model = "gemini-2.5-flash"
+
+        def generate(self, messages, **kwargs):
+            nonlocal model_called
+            model_called = True
+            return ProviderResponse(
+                content=json.dumps(
+                    {
+                        "objective": "Check unread Gmail messages",
+                        "steps": [
+                            {
+                                "step_id": 1,
+                                "title": "Open Gmail",
+                                "operation_type": "BROWSER_TASK",
+                                "tool_name": "browser_open",
+                                "arguments": {"url": "https://mail.google.com", "headless": False},
+                                "dependencies": [],
+                                "expected_result": "Gmail opened",
+                                "verification": {"kind": "tool_success"},
+                            },
+                            {
+                                "step_id": 2,
+                                "title": "Inspect inbox",
+                                "operation_type": "BROWSER_TASK",
+                                "tool_name": "browser_inspect",
+                                "arguments": {},
+                                "dependencies": [1],
+                                "expected_result": "Inbox elements detected",
+                                "verification": {"kind": "tool_success"},
+                            },
+                            {
+                                "step_id": 3,
+                                "title": "Read unread emails",
+                                "operation_type": "BROWSER_TASK",
+                                "tool_name": "browser_read_page",
+                                "arguments": {"max_chars": 4000},
+                                "dependencies": [2],
+                                "expected_result": "Unread messages read",
+                                "verification": {"kind": "tool_success"},
+                            },
+                        ],
+                    }
+                ),
+                provider="gemini",
+                model="gemini-2.5-flash",
+            )
+
+    planner = TaskPlanner(
+        router=SimpleNamespace(
+            resolve_for_query=lambda _q: SimpleNamespace(
+                provider_key="gemini", mode="online", model="gemini-2.5-flash", reason="test"
+            ),
+            get_provider=lambda _k=None: _DecomposeProvider(),
+        ),  # type: ignore[arg-type]
+        tool_registry=registry,
+        permission_manager=perms,
+    )
+    planned = planner.create_plan(
+        task_id="task_decomp_1",
+        request_text="Open my browser and check unread messages in Gmail",
+        allow_model_planning=True,
+    )
+    assert model_called is True
+    assert planned.plan is not None
+    assert [s.tool_name for s in planned.plan.steps] == [
+        "browser_open",
+        "browser_inspect",
+        "browser_read_page",
+    ]
 
 
 def test_hybrid_vision_dom_loop_receives_screenshot_and_dom_and_executes(hybrid_site: str) -> None:
@@ -279,6 +356,81 @@ def test_hybrid_vision_dom_loop_receives_screenshot_and_dom_and_executes(hybrid_
         assert len(observed_calls) >= 2
         assert all(c["has_image"] for c in observed_calls)
         assert observed_calls[0]["has_dom"] is True
+        title = engine._run_on_worker(lambda: engine._active_page_sync().title())
+        assert title == "Hybrid Results"
+    finally:
+        engine.close()
+
+
+def test_hybrid_loop_supports_navigate_and_dom_selector_fallback(hybrid_site: str) -> None:
+    calls = 0
+    results_url = hybrid_site.replace("index.html", "results.html")
+
+    class _NavAndFallbackProv:
+        _api_key = "test-key"
+        model = "fake-vision-nav"
+
+        def supports_vision(self) -> bool:
+            return True
+
+        def generate(self, messages, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                payload = {
+                    "observation_summary": "Blank page is currently open.",
+                    "identified_target": "",
+                    "target_type": "none",
+                    "confidence": 0.95,
+                    "intended_action": "NAVIGATE",
+                    "action_text": hybrid_site,
+                    "reason": "Navigate to target site from blank page",
+                    "needs_reobserve": True,
+                }
+            elif calls == 2:
+                payload = {
+                    "observation_summary": "Click Me button visible.",
+                    "identified_target": "",
+                    "dom_selector": "#hover_btn",
+                    "center_coordinates": [0.2, 0.3],
+                    "confidence": 0.92,
+                    "intended_action": "CLICK",
+                    "reason": "Click button using dom_selector fallback for identified_target",
+                    "needs_reobserve": True,
+                }
+            elif calls == 3:
+                payload = {
+                    "observation_summary": "Navigate to results",
+                    "identified_target": "",
+                    "confidence": 0.95,
+                    "intended_action": "NAVIGATE",
+                    "action_text": results_url,
+                    "reason": "Open results page",
+                    "needs_reobserve": True,
+                }
+            else:
+                payload = {
+                    "observation_summary": "Hybrid Results loaded.",
+                    "identified_target": "",
+                    "confidence": 0.99,
+                    "intended_action": "DONE",
+                    "reason": "Done",
+                    "needs_reobserve": False,
+                }
+            return ProviderResponse(content=json.dumps(payload), provider="gemini", model="fake-vision-nav")
+
+    engine = BrowserEngine(browser_type="chromium", headless=True, pointer_enabled=True, pointer_speed="fast")
+    try:
+        assert engine.open(url="", headless=True)["running"] is True
+        router = SimpleNamespace(get_provider=lambda _k: _NavAndFallbackProv())
+        reasoner = VisualReasoningEngine(router, engine.screenshot_engine, confidence_threshold=0.55)
+        res = run_visual_step_loop(
+            engine=engine,
+            reasoner=reasoner,
+            task_objective="Open site, click button, go to results",
+            max_iterations=6,
+        )
+        assert res["status"] == "COMPLETED"
         title = engine._run_on_worker(lambda: engine._active_page_sync().title())
         assert title == "Hybrid Results"
     finally:

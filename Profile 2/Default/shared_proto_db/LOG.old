@@ -1,2 +1,3 @@
-2026/12/08-18:02:05.743 39c8 Creating DB C:\Users\Deep\Documents\Test Files\Agent_ZETRO\Profile 2\Default\shared_proto_db since it was missing.
-2026/12/08-18:02:05.754 39c8 Reusing MANIFEST C:\Users\Deep\Documents\Test Files\Agent_ZETRO\Profile 2\Default\shared_proto_db/MANIFEST-000001
+2026/12/08-18:12:10.535 22ec Reusing MANIFEST C:\Users\Deep\Documents\Test Files\Agent_ZETRO\Profile 2\Default\shared_proto_db/MANIFEST-000001
+2026/12/08-18:12:10.536 22ec Recovering log #3
+2026/12/08-18:12:10.536 22ec Reusing old log C:\Users\Deep\Documents\Test Files\Agent_ZETRO\Profile 2\Default\shared_proto_db/000003.log 

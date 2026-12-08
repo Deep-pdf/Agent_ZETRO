@@ -1,2 +1,3 @@
-2026/12/08-18:07:45.951 45b4 Creating DB C:\Users\Deep\Documents\Test Files\Agent_ZETRO\Profile 2\Default\Sync Data\LevelDB since it was missing.
-2026/12/08-18:07:45.979 45b4 Reusing MANIFEST C:\Users\Deep\Documents\Test Files\Agent_ZETRO\Profile 2\Default\Sync Data\LevelDB/MANIFEST-000001
+2026/12/08-18:13:28.199 3c64 Reusing MANIFEST C:\Users\Deep\Documents\Test Files\Agent_ZETRO\Profile 2\Default\Sync Data\LevelDB/MANIFEST-000001
+2026/12/08-18:13:28.202 3c64 Recovering log #3
+2026/12/08-18:13:28.203 3c64 Reusing old log C:\Users\Deep\Documents\Test Files\Agent_ZETRO\Profile 2\Default\Sync Data\LevelDB/000003.log 
