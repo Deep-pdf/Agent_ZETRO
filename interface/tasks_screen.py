@@ -502,9 +502,21 @@ class TasksScreen(QWidget):
         timeline_lines = [
             f"DESCRIPTION:\n{task.description}\n",
             f"CREATED: {task.created_at} | STARTED: {task.started_at or 'N/A'} | COMPLETED: {task.completed_at or 'N/A'}\n",
-            "EXECUTION TIMELINE:",
-            "-" * 40,
         ]
+        if saved_plan_info is not None:
+            plan_obj, _ = saved_plan_info
+            total_s = len(plan_obj.steps)
+            timeline_lines.append("LIVE STEP PROGRESS:")
+            for s in plan_obj.steps:
+                disp_status = "WAITING" if s.status == "PENDING" else s.status
+                timeline_lines.append(f"[{s.step_id}/{total_s}] {s.title} — {disp_status}")
+            timeline_lines.append("")
+        timeline_lines.extend(
+            [
+                "EXECUTION TIMELINE:",
+                "-" * 40,
+            ]
+        )
         for ev in events:
             st = f"[{ev.status}] " if ev.status else ""
             timeline_lines.append(f"{ev.created_at} | {ev.event_type:10s} | {st}{ev.message}")
@@ -523,18 +535,20 @@ class TasksScreen(QWidget):
         # Execution Plan view
         if saved_plan_info is not None:
             plan_obj, ckpt = saved_plan_info
+            total_s = len(plan_obj.steps)
             plan_lines = [
                 f"OBJECTIVE : {plan_obj.objective}",
-                f"CHECKPOINT: Step {ckpt}/{len(plan_obj.steps)}",
+                f"CHECKPOINT: Step {ckpt}/{total_s}",
                 "-" * 50,
             ]
             for s in plan_obj.steps:
                 deps = f" (deps: {s.dependencies})" if s.dependencies else ""
+                disp_status = "WAITING" if s.status == "PENDING" else s.status
                 plan_lines.append(
-                    f"STEP {s.step_id}: {s.title}{deps}\n"
+                    f"[{s.step_id}/{total_s}] {s.title} — {disp_status}{deps}\n"
                     f"  TOOL   : {s.tool_name} ({s.operation_type})\n"
-                    f"  STATUS : {s.status}  |  VERIFICATION: {s.verification_status}  |  ATTEMPTS: {s.attempts}\n"
-                    f"  RESULT : {s.result_summary or s.error or 'Pending'}"
+                    f"  VERIFY : {s.verification_status}  |  ATTEMPTS: {s.attempts}\n"
+                    f"  RESULT : {s.result_summary or s.error or 'Waiting'}"
                 )
             self.plan_view.setPlainText("\n".join(plan_lines))
         else:

@@ -372,19 +372,30 @@ class TaskManager:
         warnings: Sequence[str] = (),
         verification_notes: Sequence[str] = (),
         attention_items: Sequence[str] = (),
+        status: str = TaskStatus.FAILED,
     ) -> TaskRecord | None:
         now = utc_now_iso()
+        target_status = (
+            TaskStatus.PARTIALLY_COMPLETED
+            if status == TaskStatus.PARTIALLY_COMPLETED
+            else TaskStatus.FAILED
+        )
+        activity_label = (
+            "Partially completed"
+            if target_status == TaskStatus.PARTIALLY_COMPLETED
+            else "Failed"
+        )
         updated = self._repo.update_task_status(
             task_id=task_id,
-            status=TaskStatus.FAILED,
-            activity="Failed",
+            status=target_status,
+            activity=activity_label,
             progress_percent=None,
             provider=provider or None,
             model=model or None,
             completed_at=now,
             error_details=error_text,
             event_type="ERROR",
-            event_message=f"Task failed: {error_text}",
+            event_message=f"Task {activity_label.lower()}: {error_text}",
         )
         if updated is None:
             return None
@@ -398,12 +409,12 @@ class TaskManager:
         )
         return self._repo.update_task_status(
             task_id=task_id,
-            status=TaskStatus.FAILED,
-            activity="Failed",
+            status=target_status,
+            activity=activity_label,
             progress_percent=None,
             final_report=report,
             event_type="REPORT",
-            event_message="Generated failure report",
+            event_message=f"Generated {activity_label.lower()} report",
         )
 
     def cancel_task(

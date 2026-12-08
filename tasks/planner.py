@@ -282,50 +282,28 @@ class TaskPlanner:
         ):
             return self._build_search_copy_summarize_plan(task_id, text)
 
-        # 2. Create directory + create file(s) workflow
+        # 2. Create directory + file(s) + write/append/copy/summarize/verify workflow
         dir_match = re.search(
-            r"(?:create|make)\s+(?:a\s+)?(?:folder|directory|dir)\s+(?:named\s+|called\s+)?['\"]?([^\s,'\"]+)['\"]?",
+            r"(?:create|make)\s+(?:a\s+)?(?:folder|directory|dir)\s+(?:named\s+|called\s+)?['\"]?([^\s,'\"\.]+)['\"]?",
             text,
             re.IGNORECASE,
         )
-        file_match = re.search(
-            r"(?:create|make|write)\s+(?:a\s+)?(?:text\s+)?file\s+(?:named\s+|called\s+)?['\"]?([^\s,'\"]+\.[a-z0-9]{1,8})['\"]?",
+        file_names = re.findall(
+            r"\b([A-Za-z0-9_\-]+\.[A-Za-z0-9]{1,8})\b",
             text,
-            re.IGNORECASE,
         )
-        if dir_match and file_match:
-            folder_name = dir_match.group(1).strip()
-            file_name = file_match.group(1).strip()
-            base_dir = self._default_base_dir()
-            folder_path = str((base_dir / folder_name).resolve())
-            file_path = str((Path(folder_path) / file_name).resolve())
-            content_m = re.search(r"(?:with\s+content|saying|containing)\s+['\"]([^'\"]+)['\"]", text, re.IGNORECASE)
-            content = content_m.group(1) if content_m else f"Created by ZETRO for {file_name}"
-            return TaskPlan(
+        # Deduplicate while preserving order
+        unique_files: list[str] = []
+        for fn in file_names:
+            if fn not in unique_files:
+                unique_files.append(fn)
+
+        if dir_match and unique_files:
+            return self._build_create_workflow_plan(
                 task_id=task_id,
-                original_request=text,
-                objective=f"Create directory '{folder_name}' and file '{file_name}'",
-                steps=[
-                    PlanStep(
-                        step_id=1,
-                        title=f"Create directory {folder_name}",
-                        operation_type=FilesystemIntent.CREATE_DIRECTORY,
-                        tool_name="create_directory",
-                        arguments={"path": folder_path},
-                        expected_result=f"Directory {folder_path} exists.",
-                        verification=VerificationSpec(kind="dir_exists", target_path=folder_path),
-                    ),
-                    PlanStep(
-                        step_id=2,
-                        title=f"Create file {file_name}",
-                        operation_type=FilesystemIntent.CREATE_FILE,
-                        tool_name="create_text_file",
-                        arguments={"path": file_path, "content": content, "overwrite": False},
-                        dependencies=[1],
-                        expected_result=f"File {file_path} exists.",
-                        verification=VerificationSpec(kind="file_exists", target_path=file_path),
-                    ),
-                ],
+                text=text,
+                folder_name=dir_match.group(1).strip(),
+                file_names=unique_files,
             )
 
         # 3. Single-step deterministic search fallback
@@ -394,6 +372,261 @@ class TaskPlanner:
                 )
 
         return None
+
+    def _build_create_workflow_plan(
+        self,
+        *,
+        task_id: str,
+        text: str,
+        folder_name: str,
+        file_names: list[str],
+    ) -> TaskPlan:
+        """Build a sequential multi-step plan for creating a folder and files with content/summary/copy/verify."""
+        low = text.lower()
+        base_dir = self._default_base_dir()
+        for known in ("documents", "downloads", "desktop"):
+            if re.search(rf"\bin\s+(?:my\s+)?{known}\b", low):
+                resolved_known = self._resolve_folder_hint(known)
+                if resolved_known:
+                    base_dir = Path(resolved_known)
+                    break
+
+        folder_path = str((base_dir / folder_name).resolve())
+        steps: list[PlanStep] = [
+            PlanStep(
+                step_id=1,
+                title=f"Create folder {folder_name}",
+                operation_type=FilesystemIntent.CREATE_DIRECTORY,
+                tool_name="create_directory",
+                arguments={"path": folder_path},
+                expected_result=f"Directory {folder_path} exists.",
+                verification=VerificationSpec(kind="dir_exists", target_path="{{step_1.created_path}}"),
+            )
+        ]
+
+        # Extract quoted or unquoted primary write content (e.g. "write Hello from ZETRO." or "with content 'Hello'")
+        quoted_m = re.search(
+            r"(?:with\s+content|saying|containing|write)\s+['\"]([^'\"]+)['\"]",
+            text,
+            re.IGNORECASE,
+        )
+        unquoted_write_m = re.search(
+            r"\bwrite\s+([^.\n]+?)(?=(?:\.\s*(?:then|finally|after|next)\b|[.!?\n]|$))",
+            text,
+            re.IGNORECASE,
+        )
+        primary_content = (
+            quoted_m.group(1).strip()
+            if quoted_m
+            else (
+                unquoted_write_m.group(1).strip()
+                if unquoted_write_m
+                else f"Created by ZETRO for {file_names[0]}"
+            )
+        )
+
+        # Check if a second file is a summary of the first file
+        wants_summary = bool(re.search(r"\bsummar(?:y|ize)\b", low)) and len(file_names) >= 2
+        wants_append = re.search(r"\bappend\s+['\"]?([^'\"\.\n]+)['\"]?", text, re.IGNORECASE)
+        wants_copy = re.search(r"\bcopy\s+(?:it|the\s+file|[^\s]+)\s+to\s+(?:another\s+folder\s+)?['\"]?([^\s,'\"\.]+)['\"]?", text, re.IGNORECASE)
+        wants_verify = bool(re.search(r"\b(verify|read\s+back|check|report\s+their\s+contents)\b", low))
+
+        next_id = 2
+        created_file_steps: list[tuple[int, str]] = []
+
+        # Step 2: Create primary file
+        first_file = file_names[0]
+        first_path = f"{{{{step_1.created_path}}}}/{first_file}"
+        steps.append(
+            PlanStep(
+                step_id=next_id,
+                title=f"Create {first_file} and write content",
+                operation_type=FilesystemIntent.CREATE_FILE,
+                tool_name="create_text_file",
+                arguments={"path": first_path, "content": primary_content, "overwrite": True},
+                dependencies=[1],
+                expected_result=f"{first_file} created with requested content.",
+                verification=VerificationSpec(
+                    kind="content_contains",
+                    target_path=f"{{{{step_{next_id}.file_path}}}}",
+                    expected_text=primary_content,
+                ),
+            )
+        )
+        first_file_step = next_id
+        created_file_steps.append((first_file_step, first_file))
+        next_id += 1
+
+        # Optional append step
+        if wants_append:
+            append_text = wants_append.group(1).strip()
+            steps.append(
+                PlanStep(
+                    step_id=next_id,
+                    title=f"Append content to {first_file}",
+                    operation_type=FilesystemIntent.APPEND_FILE,
+                    tool_name="append_file",
+                    arguments={"path": f"{{{{step_{first_file_step}.file_path}}}}", "content": append_text},
+                    dependencies=[first_file_step],
+                    expected_result=f"Appended content to {first_file}.",
+                    verification=VerificationSpec(
+                        kind="content_contains",
+                        target_path=f"{{{{step_{first_file_step}.file_path}}}}",
+                        expected_text=append_text,
+                    ),
+                )
+            )
+            next_id += 1
+
+        # Optional copy step
+        if wants_copy:
+            dest_name = wants_copy.group(1).strip()
+            dest_dir = str((base_dir / dest_name).resolve())
+            steps.append(
+                PlanStep(
+                    step_id=next_id,
+                    title=f"Create destination folder {dest_name}",
+                    operation_type=FilesystemIntent.CREATE_DIRECTORY,
+                    tool_name="create_directory",
+                    arguments={"path": dest_dir},
+                    dependencies=[first_file_step],
+                    verification=VerificationSpec(kind="dir_exists", target_path=f"{{{{step_{next_id}.created_path}}}}"),
+                )
+            )
+            dest_dir_step = next_id
+            next_id += 1
+            steps.append(
+                PlanStep(
+                    step_id=next_id,
+                    title=f"Copy {first_file} to {dest_name}",
+                    operation_type=FilesystemIntent.COPY_FILE,
+                    tool_name="copy_file",
+                    arguments={
+                        "source_path": f"{{{{step_{first_file_step}.file_path}}}}",
+                        "destination_directory": f"{{{{step_{dest_dir_step}.created_path}}}}",
+                        "overwrite": True,
+                    },
+                    dependencies=[first_file_step, dest_dir_step],
+                    verification=VerificationSpec(
+                        kind="file_matches_source",
+                        source_path=f"{{{{step_{first_file_step}.file_path}}}}",
+                        target_path=f"{{{{step_{next_id}.destination_path}}}}",
+                    ),
+                )
+            )
+            next_id += 1
+
+        # Optional summary file workflow or additional sequential files
+        if wants_summary:
+            read_step_id = next_id
+            steps.append(
+                PlanStep(
+                    step_id=read_step_id,
+                    title=f"Read {first_file} for summary",
+                    operation_type=FilesystemIntent.READ_FILE,
+                    tool_name="read_file",
+                    arguments={"path": f"{{{{step_{first_file_step}.file_path}}}}"},
+                    dependencies=[first_file_step],
+                    expected_result=f"Read {first_file} content.",
+                )
+            )
+            next_id += 1
+
+            sum_step_id = next_id
+            steps.append(
+                PlanStep(
+                    step_id=sum_step_id,
+                    title=f"Generate summary of {first_file}",
+                    operation_type=FilesystemIntent.GENERAL,
+                    tool_name="llm_summarize",
+                    arguments={
+                        "content": f"{{{{step_{read_step_id}.content}}}}",
+                        "instruction": f"Create a short, factual summary of {first_file}.",
+                    },
+                    dependencies=[read_step_id],
+                    expected_result="Summary generated.",
+                )
+            )
+            next_id += 1
+
+            second_file = file_names[1]
+            second_step_id = next_id
+            steps.append(
+                PlanStep(
+                    step_id=second_step_id,
+                    title=f"Create {second_file} with summary",
+                    operation_type=FilesystemIntent.CREATE_FILE,
+                    tool_name="create_text_file",
+                    arguments={
+                        "path": f"{{{{step_1.created_path}}}}/{second_file}",
+                        "content": f"{{{{step_{sum_step_id}.summary}}}}",
+                        "overwrite": True,
+                    },
+                    dependencies=[1, sum_step_id],
+                    expected_result=f"{second_file} created with summary.",
+                    verification=VerificationSpec(
+                        kind="file_non_empty",
+                        target_path=f"{{{{step_{second_step_id}.file_path}}}}",
+                    ),
+                )
+            )
+            created_file_steps.append((second_step_id, second_file))
+            next_id += 1
+            extra_files = file_names[2:]
+        else:
+            extra_files = file_names[1:]
+
+        prev_dep = next_id - 1
+        for extra_file in extra_files:
+            extra_id = next_id
+            steps.append(
+                PlanStep(
+                    step_id=extra_id,
+                    title=f"Create {extra_file}",
+                    operation_type=FilesystemIntent.CREATE_FILE,
+                    tool_name="create_text_file",
+                    arguments={
+                        "path": f"{{{{step_1.created_path}}}}/{extra_file}",
+                        "content": f"Created by ZETRO for {extra_file}",
+                        "overwrite": True,
+                    },
+                    dependencies=[1, prev_dep],
+                    expected_result=f"{extra_file} created.",
+                    verification=VerificationSpec(
+                        kind="file_non_empty",
+                        target_path=f"{{{{step_{extra_id}.file_path}}}}",
+                    ),
+                )
+            )
+            created_file_steps.append((extra_id, extra_file))
+            prev_dep = extra_id
+            next_id += 1
+
+        # Final read-back verification steps when requested (or for multi-step write tasks)
+        if wants_verify or wants_summary:
+            for f_step_id, f_name in created_file_steps:
+                if wants_summary and f_step_id == first_file_step:
+                    # Already read in read_step_id; read again only if explicitly verifying both at the end
+                    pass
+                steps.append(
+                    PlanStep(
+                        step_id=next_id,
+                        title=f"Verify and read {f_name}",
+                        operation_type=FilesystemIntent.READ_FILE,
+                        tool_name="read_file",
+                        arguments={"path": f"{{{{step_{f_step_id}.file_path}}}}"},
+                        dependencies=[f_step_id],
+                        expected_result=f"Verified {f_name} contents.",
+                    )
+                )
+                next_id += 1
+
+        return TaskPlan(
+            task_id=task_id,
+            original_request=text,
+            objective=f"Create folder '{folder_name}' and complete requested file operations",
+            steps=steps,
+        )
 
     def _build_search_copy_summarize_plan(self, task_id: str, text: str) -> TaskPlan:
         file_m = re.search(r"\b([A-Za-z0-9_\-\.]+\.[A-Za-z0-9]{1,8})\b", text)

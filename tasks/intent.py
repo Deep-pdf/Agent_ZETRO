@@ -150,6 +150,20 @@ def classify_filesystem_intent(request_text: str) -> IntentClassification:
         )
 
     # 1b. Multi-step workflow combining multiple distinct filesystem actions (e.g. create + write + rename + copy)
+    has_dir_create = bool(
+        re.search(r"\b(create|make|new)\s+(?:a\s+)?(?:folder|directory|dir)\b", low)
+    )
+    has_file_op = bool(
+        _FILE_WORDS_RE.search(low) or _EXT_RE.search(low)
+    ) and bool(
+        re.search(r"\b(create|make|write|append|overwrite|copy|move|rename|read|verify|summar)\b", low)
+    )
+    if has_dir_create and has_file_op and ("," in low or " and " in low or " then " in low or "." in low):
+        return IntentClassification(
+            FilesystemIntent.MULTI_STEP,
+            "Request combines directory creation with file creation/editing/verification.",
+        )
+
     distinct_verbs = 0
     if re.search(r"\b(create|make|new)\b", low) and not _is_copy_phrase(low):
         distinct_verbs += 1
@@ -161,9 +175,9 @@ def classify_filesystem_intent(request_text: str) -> IntentClassification:
         distinct_verbs += 1
     if re.search(r"\b(delete|remove|erase)\b", low):
         distinct_verbs += 1
-    if _is_overwrite_phrase(low) or re.search(r"\bwrite\b", low):
+    if _is_overwrite_phrase(low) or re.search(r"\b(write|append)\b", low):
         distinct_verbs += 1
-    if distinct_verbs >= 2 and ("," in low or " and " in low or " then " in low):
+    if distinct_verbs >= 2 and ("," in low or " and " in low or " then " in low or "." in low):
         return IntentClassification(
             FilesystemIntent.MULTI_STEP,
             "Request combines multiple sequential filesystem operations.",

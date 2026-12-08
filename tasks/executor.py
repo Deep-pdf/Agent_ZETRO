@@ -156,7 +156,7 @@ class TaskExecutor:
         disambiguation_coordinator: DisambiguationCoordinator | None = None,
         path_resolver: SmartPathResolver | None = None,
         fs_context: FilesystemContext | None = None,
-        max_steps: int = 5,
+        max_steps: int = 12,
         planner: TaskPlanner | None = None,
         validator: PlanValidator | None = None,
         recovery_engine: RecoveryEngine | None = None,
@@ -864,6 +864,9 @@ class TaskExecutor:
                     if obs.get("success"):
                         out_raw = obs.get("output")
                         step_out_dict = dict(out_raw) if isinstance(out_raw, dict) else {"value": out_raw}
+                        if isinstance(step_out_dict.get("path"), str):
+                            step_out_dict.setdefault("created_path", step_out_dict["path"])
+                            step_out_dict.setdefault("file_path", step_out_dict["path"])
                         if step.tool_name in {"search_files_by_name", "search_files", "search_files_by_extension", "search_files_by_content"}:
                             matches = step_out_dict.get("matches") or []
                             for r in (step_out_dict.get("roots_searched") or []):
@@ -955,13 +958,19 @@ class TaskExecutor:
 
         failed_steps = [s for s in plan.steps if s.status == StepStatus.FAILED]
         if failed_steps:
+            completed_count = sum(1 for s in plan.steps if s.status == StepStatus.COMPLETED)
+            final_status = (
+                TaskStatus.PARTIALLY_COMPLETED
+                if completed_count > 0
+                else TaskStatus.FAILED
+            )
             err_summary = "; ".join(f"Step {s.step_id}: {s.error}" for s in failed_steps)
             self._tasks.save_task_memory(
                 TaskMemoryRecord(
                     task_id=task_id,
                     request=plan.original_request,
                     objective=plan.objective,
-                    status=TaskStatus.FAILED,
+                    status=final_status,
                     result_summary=err_summary,
                     file_refs=files_changed,
                 )
@@ -976,14 +985,25 @@ class TaskExecutor:
                 warnings=warnings,
                 verification_notes=verification_notes,
                 attention_items=attention_items,
+                status=final_status,
             )
             emit_update()
-            return ExecutionOutcome(task_id=task_id, status=TaskStatus.FAILED, error=err_summary)
+            return ExecutionOutcome(task_id=task_id, status=final_status, error=err_summary)
 
-        # Build concise final summary from step results
+        # Build concise final summary from step results (including verified read_file contents)
+        read_snippets: list[str] = []
+        for s in plan.steps:
+            if s.tool_name == "read_file":
+                s_out = step_outputs.get(s.step_id, {})
+                if isinstance(s_out.get("content"), str):
+                    p_label = s_out.get("path", s.title)
+                    read_snippets.append(f"[{p_label}]\n{s_out['content']}")
+
         last_out = step_outputs.get(plan.steps[-1].step_id, {})
         if "summary" in last_out:
             answer = f"{plan.objective}\n\nSummary:\n{last_out['summary']}"
+        elif read_snippets:
+            answer = f"Completed: {plan.objective}\n\nVerified Contents:\n" + "\n\n".join(read_snippets)
         elif "content" in last_out:
             answer = f"{plan.objective}\n\n{last_out['content']}"
         elif "matches" in last_out:
@@ -1212,6 +1232,11 @@ class TaskExecutor:
                 else (op_spec.allowed_tools or None)
             )
         )
+        nudge_count = 0
+        requires_file_follow_up = (
+            op_spec.operation == FilesystemIntent.MULTI_STEP
+            and bool(re.search(r"\b(file|write|append|copy|move|rename|read|summar|verify|\.txt|\.py|\.md|\.json)\b", request_text.lower()))
+        )
 
         for step in range(1, self._max_steps + 1):
             if cancel_evt.is_set():
@@ -1370,9 +1395,69 @@ class TaskExecutor:
                     emit_update()
                     return ExecutionOutcome(task_id=task_id, status=TaskStatus.FAILED, error=err_msg)
 
+                if (
+                    requires_file_follow_up
+                    and succeeded_tools
+                    and all(t == "create_directory" for t in succeeded_tools)
+                ):
+                    if nudge_count < 2 and step < self._max_steps:
+                        nudge_count += 1
+                        scratchpad.append(ChatMessage(role="assistant", content=ai_resp.content))
+                        scratchpad.append(
+                            ChatMessage(
+                                role="user",
+                                content=(
+                                    "You only completed folder creation so far. The remaining requested file operations "
+                                    "are NOT complete. Call the next required tool (e.g. create_text_file / overwrite_file / read_file) now."
+                                ),
+                            )
+                        )
+                        continue
+                    err_summary = "Only directory creation completed; remaining requested file operations were not executed."
+                    self._tasks.fail_task(
+                        task_id,
+                        error_text=err_summary,
+                        provider=last_provider,
+                        model=last_model,
+                        actions_performed=actions_performed,
+                        status=TaskStatus.PARTIALLY_COMPLETED,
+                    )
+                    emit_update()
+                    return ExecutionOutcome(task_id=task_id, status=TaskStatus.PARTIALLY_COMPLETED, error=err_summary)
+
                 actions_performed.append(
                     f"Generated direct response via {last_provider} ({last_model})"
                 )
+                if (
+                    requires_file_follow_up
+                    and succeeded_tools
+                    and all(t == "create_directory" for t in succeeded_tools)
+                ):
+                    if nudge_count < 2 and step < self._max_steps:
+                        nudge_count += 1
+                        scratchpad.append(ChatMessage(role="assistant", content=ai_resp.content))
+                        scratchpad.append(
+                            ChatMessage(
+                                role="user",
+                                content=(
+                                    "Folder creation succeeded, but the requested file creation/writing/verification steps "
+                                    "are NOT complete. Continue calling the next required tool now."
+                                ),
+                            )
+                        )
+                        continue
+                    err_summary = "Only directory creation completed; remaining requested file operations were not executed."
+                    self._tasks.fail_task(
+                        task_id,
+                        error_text=err_summary,
+                        provider=last_provider,
+                        model=last_model,
+                        actions_performed=actions_performed,
+                        status=TaskStatus.PARTIALLY_COMPLETED,
+                    )
+                    emit_update()
+                    return ExecutionOutcome(task_id=task_id, status=TaskStatus.PARTIALLY_COMPLETED, error=err_summary)
+
                 return self._finalize_success(
                     task_id=task_id,
                     request_text=request_text,
@@ -1455,6 +1540,36 @@ class TaskExecutor:
                         ),
                         error=err_summary,
                     )
+                if (
+                    requires_file_follow_up
+                    and succeeded_tools
+                    and all(t == "create_directory" for t in succeeded_tools)
+                ):
+                    if nudge_count < 2 and step < self._max_steps:
+                        nudge_count += 1
+                        scratchpad.append(ChatMessage(role="assistant", content=ai_resp.content))
+                        scratchpad.append(
+                            ChatMessage(
+                                role="user",
+                                content=(
+                                    "Folder creation succeeded, but the requested file creation/writing/verification steps "
+                                    "are NOT complete. Continue calling the next required tool now."
+                                ),
+                            )
+                        )
+                        continue
+                    err_summary = "Only directory creation completed; remaining requested file operations were not executed."
+                    self._tasks.fail_task(
+                        task_id,
+                        error_text=err_summary,
+                        provider=last_provider,
+                        model=last_model,
+                        actions_performed=actions_performed,
+                        status=TaskStatus.PARTIALLY_COMPLETED,
+                    )
+                    emit_update()
+                    return ExecutionOutcome(task_id=task_id, status=TaskStatus.PARTIALLY_COMPLETED, error=err_summary)
+
                 return self._finalize_success(
                     task_id=task_id,
                     request_text=request_text,
