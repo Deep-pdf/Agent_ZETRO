@@ -103,12 +103,27 @@ def validate_browser_url(raw_url: str) -> str:
     return cleaned
 
 
+def _is_search_context(
+    args: dict[str, Any],
+    page_context: dict[str, Any] | None = None,
+) -> bool:
+    if isinstance(page_context, dict) and page_context.get("is_search_box"):
+        return True
+    target = str(args.get("target") or args.get("selector") or "").lower()
+    if any(tok in target for tok in ("search_query", "name='q'", 'name="q"', "searchbox", "search")):
+        if not any(kw in target for kw in ("pay", "checkout", "order", "delete", "login", "password", "post", "send")):
+            return True
+    return False
+
+
 def is_sensitive_browser_action(
     tool_name: str,
     target_hint: str | dict[str, Any] = "",
     key_name: str = "",
+    page_context: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Detect whether a browser interaction involves form submission, messaging, payments, or auth."""
+    args_dict = target_hint if isinstance(target_hint, dict) else {}
     if isinstance(target_hint, dict):
         key_name = str(target_hint.get("key") or key_name)
         target_str = str(
@@ -124,6 +139,8 @@ def is_sensitive_browser_action(
     low_key = (key_name or "").lower()
 
     if tool_name == "browser_press_key" and low_key in {"enter", "return"}:
+        if page_context is not None and _is_search_context(args_dict, page_context):
+            return False, ""
         return True, "Pressing Enter may submit a form or send a message."
 
     if tool_name == "browser_click":
@@ -136,6 +153,55 @@ def is_sensitive_browser_action(
             return True, f"Entering data into '{target_str}' involves sensitive or outbound input."
 
     return False, ""
+
+
+_INTERACTIVE_BROWSER_TOOLS: frozenset[str] = frozenset(
+    {
+        "browser_open",
+        "browser_navigate",
+        "browser_new_tab",
+        "browser_close_tab",
+        "browser_switch_tab",
+        "browser_click",
+        "browser_click_at",
+        "browser_type",
+        "browser_fill",
+        "browser_press_key",
+        "browser_scroll",
+        "browser_refresh",
+        "browser_go_back",
+        "browser_go_forward",
+    }
+)
+
+
+def evaluate_browser_permission(
+    tool_name: str,
+    args: dict[str, Any],
+    permission_mode: str,
+    page_context: dict[str, Any] | None = None,
+) -> tuple[bool, str, str]:
+    """Context-aware risk policy for browser actions across all PermissionModes.
+
+    Returns (needs_approval, risk_level, reason).
+    """
+    sensitive, sens_reason = is_sensitive_browser_action(
+        tool_name,
+        args,
+        page_context=page_context,
+    )
+    if sensitive:
+        return True, "HIGH", sens_reason
+
+    norm_mode = (permission_mode or "").strip().upper()
+    if norm_mode == "ASK EVERY TIME" and tool_name in _INTERACTIVE_BROWSER_TOOLS:
+        return (
+            True,
+            "MEDIUM",
+            f"ASK EVERY TIME mode requires approval before executing '{tool_name}'.",
+        )
+
+    return False, "LOW", ""
 
 
 def is_destructive_guess_target(target_hint: str) -> bool:

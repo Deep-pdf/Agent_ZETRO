@@ -1113,6 +1113,55 @@ class BrowserEngine:
 
         return self._run_on_worker(_op)
 
+    def get_focused_context(self) -> dict[str, Any]:
+        """Inspect the active page and focused element for context-aware permission checks."""
+        if self._browser is None or not self._browser.is_connected():
+            return {"running": False, "is_search_box": False}
+
+        def _op() -> dict[str, Any]:
+            page = self._active_page_sync()
+            info = page.evaluate(
+                """() => {
+                  const el = document.activeElement;
+                  if (!el) return { focused_tag: '' };
+                  const tag = (el.tagName || '').toLowerCase();
+                  const typeAttr = (el.getAttribute('type') || '').toLowerCase();
+                  const nameAttr = (el.getAttribute('name') || '').toLowerCase();
+                  const idAttr = (el.id || '').toLowerCase();
+                  const roleAttr = (el.getAttribute('role') || '').toLowerCase();
+                  const ariaLabel = (el.getAttribute('aria-label') || '').toLowerCase();
+                  const ph = (el.getAttribute('placeholder') || '').toLowerCase();
+                  const form = el.closest('form');
+                  const formAction = form ? (form.getAttribute('action') || '').toLowerCase() : '';
+                  const blob = [nameAttr, idAttr, roleAttr, ariaLabel, ph, formAction].join(' ');
+                  const isInput = tag === 'input' || tag === 'textarea' || ['searchbox', 'combobox', 'textbox'].includes(roleAttr);
+                  const hasSensitive = /password|passcode|pin|card|cvv|ssn|pay|checkout|purchase|order|delete|remove|login|signin|sign-in|message|comment|post/.test(blob);
+                  const hasSearch = roleAttr === 'searchbox' || typeAttr === 'search' || ['q', 'search_query', 'query', 's'].includes(nameAttr) || /search/.test(blob);
+                  return {
+                    focused_tag: tag,
+                    focused_type: typeAttr,
+                    focused_name: nameAttr,
+                    focused_id: idAttr,
+                    focused_role: roleAttr,
+                    focused_label: ariaLabel,
+                    focused_placeholder: ph,
+                    form_action: formAction,
+                    is_search_box: Boolean(isInput && hasSearch && !hasSensitive)
+                  };
+                }"""
+            )
+            return {
+                "running": True,
+                "url": redact_browser_secrets(page.url),
+                "title": page.title() or "",
+                **(info or {}),
+            }
+
+        try:
+            return self._run_on_worker(_op, timeout_s=5.0)
+        except Exception:
+            return {"running": False, "is_search_box": False}
+
 
 _SHARED_ENGINE_LOCK = threading.Lock()
 _SHARED_ENGINE: BrowserEngine | None = None

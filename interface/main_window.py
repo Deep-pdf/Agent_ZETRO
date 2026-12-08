@@ -42,7 +42,7 @@ from core.discovery import (
 )
 from core.router import AIRouter
 from interface.agent_control_screen import AgentControlScreen
-from interface.approval_dialog import AuthorizationDialog, PathSelectionDialog
+from interface.approval_dialog import AuthorizationDialog, PathSelectionDialog, parse_approval_request
 from interface.browser_screen import BrowserScreen
 from interface.crt_effects import CRTOverlay
 from interface.screens import (
@@ -1289,34 +1289,48 @@ class ZetroMainWindow(QMainWindow):
         self.footer_center.setText(f"STATUS: TASK {task_id} WAITING FOR APPROVAL")
         if self._task_manager is None:
             return
-        approvals = self._task_manager.list_approvals(task_id)
-        pending = [a for a in approvals if a.status == "PENDING"]
-        if not pending:
-            return
-        approval = pending[-1]
-        payload: dict[str, object] = {}
         try:
-            if approval.detail_payload:
-                parsed = json.loads(approval.detail_payload)
-                if isinstance(parsed, dict):
-                    payload = parsed
-        except Exception:
-            payload = {}
-        operation = str(payload.get("operation", approval.action_name))
-        target_path = str(payload.get("path", approval.target_path or ""))
-        exists = bool(payload.get("exists", False))
-        reason = str(payload.get("reason", "Authorization required by current permission mode."))
-        dialog = AuthorizationDialog(
-            task_id=task_id,
-            operation=operation,
-            target_path=target_path,
-            exists=exists,
-            reason=reason,
-            parent=self,
-        )
-        approved = dialog.exec() == QDialog.DialogCode.Accepted
-        self._on_task_approval_decided(approval.id, approved)
-        self.settings_screen.refresh_permissions_ui()
+            approvals = self._task_manager.list_approvals(task_id)
+            pending = [a for a in approvals if getattr(a, "decision", "") == "PENDING"]
+            if not pending:
+                return
+            approval = pending[-1]
+            task_rec = self._task_manager.get_task(task_id)
+            perm_mode = self._permission_manager.mode if self._permission_manager is not None else ""
+            info = parse_approval_request(approval, task=task_rec, permission_mode=perm_mode)
+
+            dialog = AuthorizationDialog(
+                task_id=info["task_id"] or task_id,
+                operation=info["operation"],
+                target_path=info["target_path"],
+                exists=info["exists"],
+                reason=info["reason"],
+                task_name=info["task_name"],
+                tool_name=info["tool"],
+                description=info["description"],
+                risk_level=info["risk_level"],
+                permission_mode=info["permission_mode"],
+                parent=self,
+            )
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            approved = accepted and dialog.decision_choice == "APPROVE_ONCE"
+            if dialog.decision_choice == "CANCEL_TASK":
+                self._on_task_cancel(task_id)
+            self._on_task_approval_decided(approval.id, approved)
+            self.settings_screen.refresh_permissions_ui()
+        except Exception as exc:
+            logging.getLogger("zetro.gui").exception("Approval dialog failed: %s", exc)
+            self.terminal_screen.append_system_message(
+                f"Approval prompt error ({type(exc).__name__}); denying safely.",
+                is_error=True,
+            )
+            try:
+                approvals = self._task_manager.list_approvals(task_id)
+                for a in approvals:
+                    if getattr(a, "decision", "") == "PENDING":
+                        self._on_task_approval_decided(a.id, False)
+            except Exception:
+                pass
 
     @Slot(str, str, list)
     def _on_worker_disambiguation_requested(

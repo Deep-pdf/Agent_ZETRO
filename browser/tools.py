@@ -43,10 +43,12 @@ def register_browser_tools(
     registry: ToolRegistry,
     browser_engine: BrowserEngine | None = None,
 ) -> None:
-    """Register all 16 validated browser automation tools in `registry`."""
+    """Register all validated browser automation tools in `registry`."""
+    resolved_eng = _resolve_engine(browser_engine)
+    setattr(registry, "_browser_engine", resolved_eng)
 
     def _engine() -> BrowserEngine:
-        return _resolve_engine(browser_engine)
+        return resolved_eng
 
     def _tool_browser_open(
         url: str | None = "",

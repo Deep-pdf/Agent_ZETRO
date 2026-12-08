@@ -12,7 +12,8 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 
-from browser.security import is_sensitive_browser_action
+from browser.engine import get_shared_browser_engine
+from browser.security import evaluate_browser_permission, is_sensitive_browser_action
 from core.router import AIRouter
 from memory.manager import MemoryManager
 from providers.base_provider import ChatMessage, ProviderError, ProviderResponse, ToolCall
@@ -464,21 +465,42 @@ class TaskExecutor:
         if perm_check.resolved_args is not None:
             effective_args = perm_check.resolved_args
 
-        sensitive_browser, sensitive_reason = is_sensitive_browser_action(tool_name, effective_args)
-        force_approval = perm_check.valid and (perm_check.needs_approval or sensitive_browser)
-        approval_op = "BROWSER_SENSITIVE" if sensitive_browser else perm_check.operation
-        approval_reason = sensitive_reason if sensitive_browser else perm_check.reason
+        if tool_name.startswith("browser_"):
+            eng = getattr(self._tools, "_browser_engine", None) or get_shared_browser_engine()
+            page_ctx = eng.get_focused_context()
+            browser_needs_app, risk_lvl, browser_reason = evaluate_browser_permission(
+                tool_name,
+                effective_args,
+                self._permissions.mode,
+                page_context=page_ctx,
+            )
+            force_approval = perm_check.valid and (perm_check.needs_approval or browser_needs_app)
+            approval_op = "BROWSER_SENSITIVE" if risk_lvl == "HIGH" else ("BROWSER_ACTION" if browser_needs_app else perm_check.operation)
+            approval_reason = browser_reason if browser_needs_app else perm_check.reason
+        else:
+            sensitive_browser, sensitive_reason = is_sensitive_browser_action(tool_name, effective_args)
+            force_approval = perm_check.valid and (perm_check.needs_approval or sensitive_browser)
+            risk_lvl = "HIGH" if sensitive_browser else "MEDIUM"
+            approval_op = "BROWSER_SENSITIVE" if sensitive_browser else perm_check.operation
+            approval_reason = sensitive_reason if sensitive_browser else perm_check.reason
 
         approved_for_step = False
         if force_approval:
             policy_ver_at_request = self._permissions.policy_version
+            target_display = (
+                perm_check.target_path
+                or str(effective_args.get("target") or effective_args.get("url") or "")
+            )
             detail_payload = json.dumps(
                 {
                     "tool": tool_name,
                     "operation": approval_op,
-                    "path": perm_check.target_path or str(effective_args.get("target") or effective_args.get("url") or ""),
+                    "path": target_display,
                     "exists": perm_check.exists,
                     "reason": approval_reason,
+                    "risk_level": risk_lvl,
+                    "permission_mode": self._permissions.mode,
+                    "description": f"Execute {tool_name}({json.dumps(effective_args)})",
                 }
             )
             approval = self._tasks.request_approval(task_id, tool_name, detail_payload)
