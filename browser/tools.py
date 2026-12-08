@@ -36,7 +36,10 @@ def _sanitize_output(value: Any) -> Any:
 
 
 def _fail(exc: Exception) -> ToolResult:
-    return ToolResult(success=False, error=redact_browser_secrets(str(exc)))
+    msg = redact_browser_secrets(str(exc)).strip()
+    if not msg:
+        msg = f"{type(exc).__name__}: browser operation failed."
+    return ToolResult(success=False, error=msg)
 
 
 def register_browser_tools(
@@ -200,6 +203,16 @@ def register_browser_tools(
                 include_vision=bool(include_vision),
                 run_ocr=bool(run_ocr),
             )
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_play_media(
+        timeout_ms: int = 4000,
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            data = _engine().play_media(timeout_ms=int(timeout_ms))
             return ToolResult(success=True, output=_sanitize_output(data))
         except (BrowserError, BrowserSecurityError, Exception) as exc:
             return _fail(exc)
@@ -473,6 +486,16 @@ def register_browser_tools(
             operation_type=FileOperation.NONE,
             path_arg_name=None,
             handler=_tool_browser_observe,
+        ),
+        ToolSpec(
+            name="browser_play_media",
+            description="Inspect, play, and verify playback of a visible HTML5 video/audio player on the active page.",
+            parameters=(
+                ToolParameter("timeout_ms", int, required=False, description="Bounded verification timeout in ms", default=4000),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_play_media,
         ),
         ToolSpec(
             name="browser_action",

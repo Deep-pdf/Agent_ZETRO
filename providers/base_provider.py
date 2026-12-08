@@ -3,8 +3,32 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import base64
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Sequence
+
+
+@dataclass(frozen=True)
+class ImageAttachment:
+    """Multimodal image payload attached to a ChatMessage."""
+
+    mime_type: str = "image/png"
+    data_bytes: bytes = b""
+    file_path: str = ""
+
+    def resolved_bytes(self) -> bytes:
+        if self.data_bytes:
+            return self.data_bytes
+        if self.file_path:
+            p = Path(self.file_path)
+            if p.is_file():
+                return p.read_bytes()
+        return b""
+
+    def to_base64(self) -> str:
+        raw = self.resolved_bytes()
+        return base64.b64encode(raw).decode("ascii") if raw else ""
 
 
 @dataclass(frozen=True)
@@ -28,6 +52,7 @@ class ChatMessage:
     tool_calls: tuple[ToolCall, ...] = ()
     tool_name: str = ""
     tool_call_id: str = ""
+    images: tuple[ImageAttachment, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize message to a standard role/content dictionary."""
@@ -80,6 +105,10 @@ class BaseProvider(ABC):
     @abstractmethod
     def generate(self, messages: Sequence[ChatMessage]) -> ProviderResponse:
         """Generate a response from the provider given conversation messages."""
+
+    def supports_vision(self) -> bool:
+        """Return True only when this provider/model natively accepts image inputs."""
+        return False
 
     def generate_with_tools(
         self,

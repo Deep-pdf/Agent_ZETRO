@@ -78,6 +78,13 @@ class OllamaProvider(BaseProvider):
         """Return True if the active Ollama model advertises native `tools` capability."""
         return "tools" in self.get_capabilities()
 
+    def supports_vision(self) -> bool:
+        """Return True if the active Ollama model supports image inputs."""
+        if "vision" in self.get_capabilities():
+            return True
+        low = self._model.lower()
+        return any(tok in low for tok in ("llava", "gemma3", "vision", "vl", "minicpm-v", "moondream", "bakllava"))
+
     @staticmethod
     def _serialize_message(msg: ChatMessage) -> dict[str, Any]:
         if msg.role == "tool":
@@ -103,7 +110,11 @@ class OllamaProvider(BaseProvider):
                     for tc in msg.tool_calls
                 ],
             }
-        return {"role": msg.role, "content": msg.content}
+        payload: dict[str, Any] = {"role": msg.role, "content": msg.content}
+        encoded_imgs = [img.to_base64() for img in (getattr(msg, "images", ()) or ()) if img.resolved_bytes()]
+        if encoded_imgs:
+            payload["images"] = encoded_imgs
+        return payload
 
     def _post_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
         endpoint = f"{self._base_url}/api/chat"

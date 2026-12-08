@@ -643,6 +643,43 @@ class TaskExecutor:
         return h.hexdigest()
 
     @staticmethod
+    def _resolve_placeholders_strict(
+        obj: Any,
+        step_outputs: dict[int, dict[str, Any]],
+    ) -> tuple[Any, list[str]]:
+        """Resolve {{step_N.field}} placeholders and report any missing/empty references."""
+        pattern = re.compile(r"\{\{step_(\d+)\.([a-zA-Z0-9_]+)\}\}")
+        missing: list[str] = []
+
+        if isinstance(obj, str):
+            def _sub(match: re.Match[str]) -> str:
+                sid = int(match.group(1))
+                field = match.group(2)
+                step_dict = step_outputs.get(sid, {})
+                val = step_dict.get(field)
+                if val is None or (isinstance(val, str) and not val.strip()):
+                    missing.append(f"step_{sid}.{field}")
+                    return ""
+                return str(val)
+
+            return pattern.sub(_sub, obj), missing
+        if isinstance(obj, dict):
+            out_dict: dict[str, Any] = {}
+            for k, v in obj.items():
+                rv, rm = TaskExecutor._resolve_placeholders_strict(v, step_outputs)
+                out_dict[k] = rv
+                missing.extend(rm)
+            return out_dict, missing
+        if isinstance(obj, list):
+            out_list: list[Any] = []
+            for v in obj:
+                rv, rm = TaskExecutor._resolve_placeholders_strict(v, step_outputs)
+                out_list.append(rv)
+                missing.extend(rm)
+            return out_list, missing
+        return obj, missing
+
+    @staticmethod
     def _resolve_placeholders(obj: Any, step_outputs: dict[int, dict[str, Any]]) -> Any:
         pattern = re.compile(r"\{\{step_(\d+)\.([a-zA-Z0-9_]+)\}\}")
         if isinstance(obj, str):
@@ -770,6 +807,7 @@ class TaskExecutor:
             plan.context["step_outputs"] = {str(k): v for k, v in step_outputs.items()}
             self._tasks.save_plan(plan, checkpoint_step=step_num)
 
+        consecutive_failures = 0
         for step in plan.steps:
             if step.step_id < start_from_step and step.status == StepStatus.COMPLETED:
                 continue
@@ -804,6 +842,23 @@ class TaskExecutor:
                 emit_update()
                 return ExecutionOutcome(task_id=task_id, status=TaskStatus.FAILED, error=err_msg)
 
+            if consecutive_failures >= 3:
+                err_msg = f"Stopped after {consecutive_failures} consecutive step failures to prevent infinite execution."
+                step.status = StepStatus.SKIPPED
+                step.error = err_msg
+                warnings.append(err_msg)
+                self._tasks.fail_task(
+                    task_id,
+                    error_text=err_msg,
+                    provider=last_provider,
+                    model=last_model,
+                    actions_performed=actions_performed,
+                    plan=plan,
+                    warnings=warnings,
+                )
+                emit_update()
+                return ExecutionOutcome(task_id=task_id, status=TaskStatus.FAILED, error=err_msg)
+
             # Dependency gate: never execute a dependent step if a prerequisite failed
             unmet = [
                 dep
@@ -822,6 +877,7 @@ class TaskExecutor:
             completed_before = sum(1 for s in plan.steps if s.status == StepStatus.COMPLETED)
             progress = int((completed_before / float(total_steps)) * 95)
             step.status = StepStatus.RUNNING
+            step_start_ts = time.monotonic()
             self._tasks.transition(
                 task_id,
                 TaskStatus.RUNNING,
@@ -829,12 +885,26 @@ class TaskExecutor:
                 progress_percent=progress,
                 provider=last_provider,
                 model=last_model,
-                event_message=f"Starting Step {step.step_id}: {step.title}",
+                event_message=f"Starting Step {step.step_id}: {step.title} [{step.tool_name}]",
             )
             save_checkpoint(step.step_id - 1)
             emit_update()
 
-            resolved_args = self._resolve_placeholders(step.arguments, step_outputs)
+            resolved_args, missing_refs = self._resolve_placeholders_strict(step.arguments, step_outputs)
+            if missing_refs:
+                err_msg = (
+                    f"Missing resolved output reference(s): {', '.join(missing_refs)}. "
+                    "Previous step did not produce a valid value."
+                )
+                step.status = StepStatus.FAILED
+                step.error = err_msg
+                step.verification_status = "FAILED"
+                attention_items.append(f"Step {step.step_id} ({step.title}) failed: {err_msg}")
+                self._tasks.add_step_event(task_id, f"Step {step.step_id} aborted: {err_msg}")
+                consecutive_failures += 1
+                save_checkpoint(step.step_id)
+                emit_update()
+                continue
             tried_sigs: set[str] = {self._recovery.signature(step.tool_name, resolved_args)}
             max_tries = (
                 min(step.retry_policy.max_retries, self._max_recovery_attempts)
@@ -902,6 +972,10 @@ class TaskExecutor:
                             step_out_dict["formatted_source"] = f"Source: {b_title} ({b_url})\n{b_text}"
                         elif step.tool_name == "browser_extract_links":
                             links = step_out_dict.get("links") or []
+                            if not step_out_dict.get("first_link") and links and isinstance(links[0], dict):
+                                step_out_dict["first_link"] = str(links[0].get("url") or "")
+                            if not step_out_dict.get("first_result_link") and step_out_dict.get("first_link"):
+                                step_out_dict["first_result_link"] = str(step_out_dict["first_link"])
                             for idx, item in enumerate(links[:5], start=1):
                                 if isinstance(item, dict) and item.get("url"):
                                     step_out_dict.setdefault(f"link_{idx}", str(item["url"]))
@@ -949,16 +1023,24 @@ class TaskExecutor:
                     self._tasks.add_step_event(task_id, f"Recovery action: {rec.reason}")
                     resolved_args = rec.adjusted_args
 
+            step_dur_ms = int((time.monotonic() - step_start_ts) * 1000)
             if not step_succeeded:
+                consecutive_failures += 1
                 if searched_locs and "searched" not in last_step_err.lower():
                     last_step_err = f"{last_step_err} (Searched: {', '.join(searched_locs)})"
                 step.status = StepStatus.FAILED
                 step.error = last_step_err
                 step.verification_status = "FAILED"
                 attention_items.append(f"Step {step.step_id} ({step.title}) failed: {last_step_err}")
+                self._tasks.add_step_event(
+                    task_id,
+                    f"Step {step.step_id} failed in {step_dur_ms}ms (retries={step.attempts - 1}): {last_step_err}",
+                )
                 save_checkpoint(step.step_id)
                 emit_update()
                 continue
+
+            consecutive_failures = 0
 
             # Verification phase
             step.status = StepStatus.VERIFYING
@@ -1271,6 +1353,8 @@ class TaskExecutor:
             )
         )
         nudge_count = 0
+        start_ts = time.monotonic()
+        seen_tool_calls: dict[str, int] = {}
         requires_file_follow_up = (
             op_spec.operation == FilesystemIntent.MULTI_STEP
             and bool(re.search(r"\b(file|write|append|copy|move|rename|read|summar|verify|\.txt|\.py|\.md|\.json)\b", request_text.lower()))
@@ -1281,6 +1365,18 @@ class TaskExecutor:
                 self._tasks.cancel_task(task_id, actions_performed=actions_performed)
                 emit_update()
                 return ExecutionOutcome(task_id=task_id, status=TaskStatus.CANCELLED)
+
+            if (time.monotonic() - start_ts) > self._max_execution_duration_s:
+                err_msg = f"Task exceeded maximum execution duration ({self._max_execution_duration_s}s)."
+                self._tasks.fail_task(
+                    task_id,
+                    error_text=err_msg,
+                    provider=last_provider,
+                    model=last_model,
+                    actions_performed=actions_performed,
+                )
+                emit_update()
+                return ExecutionOutcome(task_id=task_id, status=TaskStatus.FAILED, error=err_msg)
 
             if step == 1 and first_reactive_resp is not None:
                 ai_resp = first_reactive_resp
@@ -1324,6 +1420,19 @@ class TaskExecutor:
                         operation_id=op_spec.operation,
                         task_id=task_id,
                     )
+                    sig = f"{normalized_tc.name}:{json.dumps(normalized_tc.arguments, sort_keys=True)}"
+                    seen_tool_calls[sig] = seen_tool_calls.get(sig, 0) + 1
+                    if seen_tool_calls[sig] >= 3:
+                        err_msg = f"Stopped repeated identical tool call '{normalized_tc.name}' to prevent infinite loop."
+                        self._tasks.fail_task(
+                            task_id,
+                            error_text=err_msg,
+                            provider=last_provider,
+                            model=last_model,
+                            actions_performed=actions_performed,
+                        )
+                        emit_update()
+                        return ExecutionOutcome(task_id=task_id, status=TaskStatus.FAILED, error=err_msg)
                     outcome_or_obs = self._run_validated_tool(
                         task_id=task_id,
                         step=step,

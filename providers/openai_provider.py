@@ -53,6 +53,10 @@ class OpenAIProvider(BaseProvider):
         """OpenAI Responses API models support native function calling."""
         return True
 
+    def supports_vision(self) -> bool:
+        low = self._model.lower()
+        return any(tok in low for tok in ("gpt-4o", "gpt-4.1", "gpt-5", "o1", "o3", "o4", "vision"))
+
     def _get_client(self) -> Any:
         """Lazily construct the OpenAI client when needed."""
         if not self._api_key:
@@ -117,7 +121,20 @@ class OpenAIProvider(BaseProvider):
                         }
                     )
             else:
-                payload.append({"role": msg.role, "content": msg.content})
+                imgs = [img for img in (getattr(msg, "images", ()) or ()) if img.resolved_bytes()]
+                if imgs and msg.role == "user":
+                    content_items: list[dict[str, Any]] = [{"type": "input_text", "text": msg.content}]
+                    for img in imgs:
+                        b64 = img.to_base64()
+                        content_items.append(
+                            {
+                                "type": "input_image",
+                                "image_url": f"data:{img.mime_type or 'image/png'};base64,{b64}",
+                            }
+                        )
+                    payload.append({"role": msg.role, "content": content_items})
+                else:
+                    payload.append({"role": msg.role, "content": msg.content})
         instructions = "\n\n".join(system_parts) if system_parts else None
         return instructions, payload
 

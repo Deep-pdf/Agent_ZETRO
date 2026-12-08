@@ -22,6 +22,7 @@ from browser.pointer import (
     remove_pointer_overlay,
     update_pointer_overlay,
 )
+from browser.screenshot import ScreenshotArtifact, ScreenshotEngine
 from browser.security import (
     BrowserSecurityError,
     is_destructive_guess_target,
@@ -106,6 +107,12 @@ class BrowserEngine:
         self._cdp_url = (cdp_url or "").strip()
         self._vision_enabled = bool(vision_enabled)
         self._ocr_enabled = bool(ocr_enabled)
+        self._show_click_effects = True
+        self._show_pointer_trail = True
+        self._screenshots = ScreenshotEngine(
+            max_width=self.VIEWPORT_WIDTH,
+            max_height=self.VIEWPORT_HEIGHT,
+        )
         self._logger = logging.getLogger("zetro.browser.engine")
 
         self._lock = threading.RLock()
@@ -134,6 +141,35 @@ class BrowserEngine:
     @property
     def headless(self) -> bool:
         return self._headless
+
+    @property
+    def screenshot_engine(self) -> ScreenshotEngine:
+        return self._screenshots
+
+    def capture_viewport_screenshot(self, action_step: str = "manual") -> ScreenshotArtifact:
+        def _op() -> ScreenshotArtifact:
+            page = self._active_page_sync()
+            art = self._screenshots.capture_sync(
+                page,
+                session_id=self._session_name,
+                tab_id=max(0, self._active_idx),
+                action_step=action_step,
+            )
+            self._last_screenshot_path = art.file_path
+            return art
+
+        return self._run_on_worker(_op)
+
+    def set_pointer_effects(
+        self,
+        *,
+        show_click_effects: bool | None = None,
+        show_trail: bool | None = None,
+    ) -> None:
+        if show_click_effects is not None:
+            self._show_click_effects = bool(show_click_effects)
+        if show_trail is not None:
+            self._show_pointer_trail = bool(show_trail)
 
     def _ensure_worker(self) -> None:
         with self._lock:
@@ -344,6 +380,11 @@ class BrowserEngine:
         if not self._pointer_enabled:
             self._csp_fallback = False
             return
+        if state in {"moving", "hovering"}:
+            try:
+                page.mouse.move(cx, cy)
+            except Exception:
+                pass
         ok = update_pointer_overlay(
             page,
             x=cx,
@@ -352,6 +393,8 @@ class BrowserEngine:
             label=label,
             speed=self._pointer_speed,
             box=box,
+            show_click_effects=self._show_click_effects,
+            show_trail=self._show_pointer_trail,
         )
         self._csp_fallback = not ok
 
@@ -533,19 +576,36 @@ class BrowserEngine:
         include_vision: bool = False,
         run_ocr: bool = False,
     ) -> dict[str, Any]:
+        if include_vision and not self._vision_enabled:
+            raise BrowserError("Vision observation requested, but vision_enabled is disabled in configuration.")
+
         def _op() -> dict[str, Any]:
             page = self._active_page_sync()
+            art = None
+            if include_vision:
+                art = self._screenshots.capture_sync(
+                    page,
+                    session_id=self._session_name,
+                    tab_id=max(0, self._active_idx),
+                    action_step="observe",
+                )
             obs = observe_page_sync(
                 page,
-                include_vision=bool(include_vision and self._vision_enabled),
+                include_vision=bool(include_vision),
                 run_ocr=bool(run_ocr and self._ocr_enabled),
+                screenshot_path=art.file_path if art is not None else None,
             )
+            if include_vision and not obs.screenshot_path:
+                raise BrowserError("Vision observation failed: could not capture browser screenshot.")
             self._observation_mode = obs.observation_mode
             self._detected_elements_count = len(obs.elements)
             if obs.screenshot_path:
                 self._last_screenshot_path = obs.screenshot_path
             self._last_action = f"Observed page ({obs.observation_mode}, {len(obs.elements)} elements)"
-            return obs.to_dict()
+            out = obs.to_dict()
+            if art is not None:
+                out["screenshot_meta"] = art.to_dict()
+            return out
 
         return self._run_on_worker(_op)
 
@@ -838,6 +898,15 @@ class BrowserEngine:
 
         def _op() -> dict[str, Any]:
             page = self._ensure_session_sync()
+            current = (page.url or "").rstrip("/")
+            target_norm = clean_url.rstrip("/")
+            if current and current != "about:blank" and current == target_norm:
+                return {
+                    "url": redact_browser_secrets(page.url),
+                    "title": page.title() or "",
+                    "active_tab_id": self._active_idx,
+                    "already_on_page": True,
+                }
             self._animate_pointer_sync(page, self._pointer_x, self._pointer_y, "waiting", "NAVIGATING")
             try:
                 page.goto(clean_url, wait_until="domcontentloaded")
@@ -1120,12 +1189,25 @@ class BrowserEngine:
         def _op() -> dict[str, Any]:
             page = self._active_page_sync()
             raw_links = page.evaluate(
-                """() => Array.from(document.querySelectorAll('a[href]')).map(a => ({
-                    text: (a.innerText || a.textContent || '').trim(),
-                    href: a.href || ''
-                }))"""
+                """() => Array.from(document.querySelectorAll('a[href]')).map(a => {
+                    const st = window.getComputedStyle(a);
+                    const r = a.getBoundingClientRect();
+                    const visible = Boolean(st && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0);
+                    const inNav = Boolean(a.closest('header, nav, footer, [role="banner"], [role="navigation"], ytd-masthead'));
+                    const inMain = Boolean(a.closest('main, [role="main"], #contents, #results, article, ol, ul, .results'));
+                    const isAd = Boolean(a.closest('[data-ad], [aria-label*="Sponsored" i], .ad-showing, ytd-ad-slot-renderer'));
+                    return {
+                        text: (a.innerText || a.textContent || '').trim(),
+                        href: a.href || '',
+                        visible,
+                        in_nav: inNav,
+                        in_main: inMain,
+                        is_ad: isAd,
+                        area: r.width * r.height
+                    };
+                })"""
             )
-            results: list[dict[str, str]] = []
+            results: list[dict[str, Any]] = []
             seen: set[str] = set()
             for item in raw_links or []:
                 href = str(item.get("href", "")).strip()
@@ -1139,10 +1221,79 @@ class BrowserEngine:
                 if flt and flt not in text.lower() and flt not in safe_href.lower():
                     continue
                 seen.add(safe_href)
-                results.append({"text": redact_browser_secrets(text), "url": redact_browser_secrets(safe_href)})
+                results.append(
+                    {
+                        "text": redact_browser_secrets(text),
+                        "url": redact_browser_secrets(safe_href),
+                        "visible": bool(item.get("visible", True)),
+                        "in_nav": bool(item.get("in_nav", False)),
+                        "in_main": bool(item.get("in_main", False)),
+                        "is_ad": bool(item.get("is_ad", False)),
+                        "area": float(item.get("area", 0.0)),
+                    }
+                )
                 if len(results) >= limit:
                     break
-            return {"url": redact_browser_secrets(page.url), "links": results, "count": len(results)}
+
+            from urllib.parse import urlparse
+            cur_origin = f"{urlparse(page.url).scheme}://{urlparse(page.url).netloc}".rstrip("/")
+            non_ad_visible = [r for r in results if r["visible"] and not r["is_ad"] and not r["in_nav"] and r["text"]]
+            _chrome_tokens = ("signin", "sign-in", "login", "log-in", "accounts.google", "policies.", "/policies/", "/terms", "/privacy", "support.", "/help", "about.")
+            content_links = [
+                r
+                for r in non_ad_visible
+                if r["url"].rstrip("/") != cur_origin
+                and not any(tok in r["url"].lower() for tok in _chrome_tokens)
+                and not any(tok in r["text"].lower() for tok in ("sign in", "log in", "terms of service", "privacy policy", "skip navigation", "youtube home"))
+            ]
+            content_links.sort(key=lambda r: (1 if r["in_main"] else 0, 1 if r["area"] >= 4000 else 0), reverse=True)
+            if not content_links:
+                page.wait_for_timeout(900)
+                raw_links2 = page.evaluate(
+                    """() => Array.from(document.querySelectorAll('a[href]')).map(a => {
+                        const st = window.getComputedStyle(a);
+                        const r = a.getBoundingClientRect();
+                        const visible = Boolean(st && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0);
+                        const inNav = Boolean(a.closest('header, nav, footer, [role="banner"], [role="navigation"], ytd-masthead'));
+                        const inMain = Boolean(a.closest('main, [role="main"], #contents, #results, article, ol, ul, .results'));
+                        const isAd = Boolean(a.closest('[data-ad], [aria-label*="Sponsored" i], .ad-showing, ytd-ad-slot-renderer'));
+                        return { text: (a.innerText || a.textContent || '').trim(), href: a.href || '', visible, in_nav: inNav, in_main: inMain, is_ad: isAd, area: r.width * r.height };
+                    })"""
+                )
+                for item in raw_links2 or []:
+                    href = str(item.get("href", "")).strip()
+                    text = str(item.get("text", "")).strip()
+                    if not href or href in seen:
+                        continue
+                    try:
+                        safe_href = validate_browser_url(href)
+                    except BrowserSecurityError:
+                        continue
+                    if flt and flt not in text.lower() and flt not in safe_href.lower():
+                        continue
+                    seen.add(safe_href)
+                    results.append({"text": redact_browser_secrets(text), "url": redact_browser_secrets(safe_href), "visible": bool(item.get("visible", True)), "in_nav": bool(item.get("in_nav", False)), "in_main": bool(item.get("in_main", False)), "is_ad": bool(item.get("is_ad", False)), "area": float(item.get("area", 0.0))})
+                    if len(results) >= limit:
+                        break
+                non_ad_visible = [r for r in results if r["visible"] and not r["is_ad"] and not r["in_nav"] and r["text"]]
+                content_links = [
+                    r for r in non_ad_visible
+                    if r["url"].rstrip("/") != cur_origin
+                    and not any(tok in r["url"].lower() for tok in _chrome_tokens)
+                    and not any(tok in r["text"].lower() for tok in ("sign in", "log in", "terms of service", "privacy policy", "skip navigation", "youtube home"))
+                ]
+                content_links.sort(key=lambda r: (1 if r["in_main"] else 0, 1 if r["area"] >= 4000 else 0), reverse=True)
+            ranked = content_links or non_ad_visible or [r for r in results if not r["is_ad"]] or results
+            payload: dict[str, Any] = {
+                "url": redact_browser_secrets(page.url),
+                "links": [{"text": r["text"], "url": r["url"]} for r in results],
+                "count": len(results),
+                "first_link": ranked[0]["url"] if ranked else "",
+                "first_result_link": ranked[0]["url"] if ranked else "",
+            }
+            for idx, r in enumerate(ranked[:5], start=1):
+                payload[f"link_{idx}"] = r["url"]
+            return payload
 
         return self._run_on_worker(_op)
 
@@ -1284,6 +1435,171 @@ class BrowserEngine:
             return self._run_on_worker(_op, timeout_s=5.0)
         except Exception:
             return {"running": False, "is_search_box": False}
+
+    def get_media_state(self) -> dict[str, Any]:
+        """Inspect visible HTML5 <video>/<audio> elements on the active page."""
+
+        def _op() -> dict[str, Any]:
+            page = self._active_page_sync()
+            state = page.evaluate(
+                """() => {
+                  const media = Array.from(document.querySelectorAll('video, audio')).filter(el => {
+                    const st = window.getComputedStyle(el);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+                    if (el.tagName.toLowerCase() === 'video') {
+                      const r = el.getBoundingClientRect();
+                      return r.width > 0 && r.height > 0;
+                    }
+                    return true;
+                  });
+                  if (!media.length) return { has_media: false, count: 0 };
+                  const el = media[0];
+                  const r = el.getBoundingClientRect();
+                  return {
+                    has_media: true,
+                    count: media.length,
+                    tag: el.tagName.toLowerCase(),
+                    paused: Boolean(el.paused),
+                    ended: Boolean(el.ended),
+                    current_time: Number(el.currentTime || 0),
+                    duration: Number.isFinite(el.duration) ? Number(el.duration) : 0,
+                    ready_state: Number(el.readyState || 0),
+                    muted: Boolean(el.muted),
+                    x: r.left + r.width / 2,
+                    y: r.top + r.height / 2,
+                    width: r.width,
+                    height: r.height
+                  };
+                }"""
+            )
+            return state or {"has_media": False, "count": 0}
+
+        return self._run_on_worker(_op)
+
+    def play_media(self, timeout_ms: int = 4000) -> dict[str, Any]:
+        """Attempt and verify generic media playback without clicking already-playing players."""
+        bound_ms = max(1000, min(int(timeout_ms), 15000))
+
+        def _op() -> dict[str, Any]:
+            page = self._active_page_sync()
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=3000)
+            except Exception:
+                pass
+
+            def _read_media() -> dict[str, Any]:
+                return page.evaluate(
+                    """() => {
+                      const media = Array.from(document.querySelectorAll('video, audio')).filter(el => {
+                        const st = window.getComputedStyle(el);
+                        if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+                        if (el.tagName.toLowerCase() === 'video') {
+                          const r = el.getBoundingClientRect();
+                          return r.width > 0 && r.height > 0;
+                        }
+                        return true;
+                      });
+                      if (!media.length) return { has_media: false };
+                      const el = media[0];
+                      const r = el.getBoundingClientRect();
+                      return {
+                        has_media: true,
+                        tag: el.tagName.toLowerCase(),
+                        paused: Boolean(el.paused),
+                        ended: Boolean(el.ended),
+                        current_time: Number(el.currentTime || 0),
+                        ready_state: Number(el.readyState || 0),
+                        x: r.left + r.width / 2,
+                        y: r.top + r.height / 2,
+                        width: r.width,
+                        height: r.height
+                      };
+                    }"""
+                ) or {"has_media": False}
+
+            m0 = _read_media()
+            if not m0.get("has_media"):
+                raise BrowserError("No visible media player (<video>/<audio>) found on the page.")
+
+            # 1. Check if already playing (never repeatedly click an already-playing player!)
+            if not m0.get("paused") and not m0.get("ended"):
+                t0 = float(m0.get("current_time", 0.0))
+                page.wait_for_timeout(450)
+                m1 = _read_media()
+                t1 = float(m1.get("current_time", 0.0))
+                if not m1.get("paused") and (t1 > t0 or t1 > 0):
+                    self._last_action = "Verified active media playback"
+                    return {
+                        "playing": True,
+                        "already_playing": True,
+                        "verified": True,
+                        "current_time": t1,
+                        "url": redact_browser_secrets(page.url),
+                    }
+
+            # 2. Attempt play() via DOM API first, catching autoplay restriction
+            autoplay_note = ""
+            play_res = page.evaluate(
+                """async () => {
+                  const media = Array.from(document.querySelectorAll('video, audio')).filter(el => {
+                    const st = window.getComputedStyle(el);
+                    return st && st.display !== 'none' && st.visibility !== 'hidden';
+                  });
+                  if (!media.length) return { ok: false, error: 'no_media' };
+                  try {
+                    await media[0].play();
+                    return { ok: true, error: '' };
+                  } catch (err) {
+                    return { ok: false, error: String(err && err.name ? err.name : err) };
+                  }
+                }"""
+            )
+            if isinstance(play_res, dict) and not play_res.get("ok"):
+                autoplay_note = str(play_res.get("error", ""))
+
+            # 3. If still paused, click a visible Play button or the media element once with ZETRO pointer
+            m_chk = _read_media()
+            if m_chk.get("paused"):
+                clicked_btn = False
+                for sel in ('button[aria-label*="Play" i]', 'button[title*="Play" i]', '[role="button"][aria-label*="Play" i]'):
+                    loc = page.locator(sel)
+                    vis = self._filter_visible_enabled_sync(loc, require_enabled=True)
+                    if vis:
+                        target_loc = loc.nth(vis[0])
+                        self._animate_locator_sync(page, target_loc, "clicking", "PLAY MEDIA")
+                        target_loc.click(timeout=1500)
+                        clicked_btn = True
+                        break
+                if not clicked_btn and m_chk.get("width", 0) > 0:
+                    cx, cy = self._clamp_viewport(float(m_chk["x"]), float(m_chk["y"]))
+                    self._animate_pointer_sync(page, cx, cy, "clicking", "PLAY MEDIA")
+                    page.mouse.click(cx, cy)
+
+            # 4. Bounded poll to verify real playback advancement
+            t_start = float(_read_media().get("current_time", 0.0))
+            deadline_iters = max(2, bound_ms // 350)
+            for _ in range(deadline_iters):
+                page.wait_for_timeout(350)
+                cur = _read_media()
+                t_now = float(cur.get("current_time", 0.0))
+                if not cur.get("paused") and (t_now > t_start or t_now > 0.05):
+                    self._last_action = "Media playback verified"
+                    self._animate_pointer_sync(page, self._pointer_x, self._pointer_y, "idle", "READY")
+                    return {
+                        "playing": True,
+                        "already_playing": False,
+                        "verified": True,
+                        "current_time": t_now,
+                        "url": redact_browser_secrets(page.url),
+                    }
+
+            final_state = _read_media()
+            reason = f"Media playback failed to start within {bound_ms}ms (paused={final_state.get('paused')}, currentTime={final_state.get('current_time')})"
+            if autoplay_note:
+                reason += f"; autoplay/play() reported: {autoplay_note}"
+            raise BrowserError(reason)
+
+        return self._run_on_worker(_op, timeout_s=max(10.0, (bound_ms / 1000.0) + 5.0))
 
 
 _SHARED_ENGINE_LOCK = threading.Lock()

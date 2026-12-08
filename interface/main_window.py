@@ -315,6 +315,7 @@ class ZetroMainWindow(QMainWindow):
         self.agent_control_screen = AgentControlScreen(
             browser_engine=get_shared_browser_engine(),
             config_manager=self._config_manager,
+            router=self._brain.router,
         )
         self.settings_screen = SettingsScreen(
             self._settings,

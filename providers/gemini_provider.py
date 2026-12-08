@@ -60,6 +60,9 @@ class GeminiProvider(BaseProvider):
         """Return configured Gemini model name."""
         return self._model
 
+    def supports_vision(self) -> bool:
+        return True
+
     def _get_client(self) -> Any:
         """Lazily construct the Google GenAI client with SDK auto-retry disabled.
 
@@ -164,10 +167,20 @@ class GeminiProvider(BaseProvider):
                 continue
 
             gemini_role = "model" if msg.role == "assistant" else "user"
+            msg_parts: list[types.Part] = [types.Part.from_text(text=msg.content)]
+            for img in getattr(msg, "images", ()) or ():
+                raw = img.resolved_bytes()
+                if raw:
+                    msg_parts.append(
+                        types.Part.from_bytes(
+                            data=raw,
+                            mime_type=img.mime_type or "image/png",
+                        )
+                    )
             contents.append(
                 types.Content(
                     role=gemini_role,
-                    parts=[types.Part.from_text(text=msg.content)],
+                    parts=msg_parts,
                 )
             )
 

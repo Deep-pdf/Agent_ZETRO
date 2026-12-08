@@ -129,7 +129,7 @@ _COLLECT_DOM_AND_SHADOW_JS = r"""
     return tag;
   };
 
-  const query = 'input, textarea, select, button, a[href], [role="searchbox"], [role="textbox"], [role="combobox"], [role="button"], [role="tab"], [role="menuitem"], [role="dialog"], dialog';
+  const query = 'input, textarea, select, button, a[href], video, audio, [role="searchbox"], [role="textbox"], [role="combobox"], [role="button"], [role="tab"], [role="menuitem"], [role="dialog"], dialog';
   const collected = [];
   const walk = (root, inShadow) => {
     if (!root || collected.length >= 80) return;
@@ -163,7 +163,9 @@ _COLLECT_DOM_AND_SHADOW_JS = r"""
             y: r.top,
             width: r.width,
             height: r.height,
-            in_shadow_dom: inShadow
+            in_shadow_dom: inShadow,
+            in_nav: Boolean(el.closest && el.closest('header, nav, footer')),
+            is_ad: Boolean(el.closest && el.closest('[data-ad], [aria-label*="Sponsored" i], .ad-showing, ytd-ad-slot-renderer'))
           });
         }
       }
@@ -231,7 +233,13 @@ def _classify_concept(raw: dict[str, Any]) -> str:
         return "text_field"
     if tag == "button" or role == "button":
         return "button"
+    if tag in {"video", "audio"} or any(tok in blob for tok in ("play", "pause", "mute", "fullscreen")):
+        if tag in {"video", "audio"}:
+            return "media_player"
+        return "player_control"
     if tag == "a" or role == "link":
+        if any(tok in str(raw.get("href", "")).lower() for tok in ("/watch", "/pin/", "/video", "/reel")) or raw.get("width", 0) >= 160 and raw.get("height", 0) >= 90:
+            return "media_result"
         return "navigation_link"
     return "control"
 

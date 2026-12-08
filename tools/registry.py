@@ -168,6 +168,10 @@ class ToolRegistry:
                 raise ValueError(
                     f"Argument '{param.name}' for '{spec.name}' must be {param.param_type.__name__}."
                 )
+            if param.required and param.param_type is str and not val.strip():
+                raise ValueError(
+                    f"Required argument '{param.name}' for '{spec.name}' cannot be empty."
+                )
             validated[param.name] = val
 
         return validated

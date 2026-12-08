@@ -63,12 +63,14 @@ class AgentControlScreen(QWidget):
         self,
         browser_engine: BrowserEngine | None = None,
         config_manager: ConfigManager | None = None,
+        router: Any | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._engine = browser_engine or get_shared_browser_engine()
         self._controller = BrowserController(self._engine)
         self._config_manager = config_manager
+        self._router = router
         self._worker: _AgentBrowserWorker | None = None
         self._shot_worker: _AgentBrowserWorker | None = None
         self._active_task_id: str | None = None
@@ -182,6 +184,34 @@ class AgentControlScreen(QWidget):
         al.addWidget(self.emergency_stop_btn)
         root.addWidget(agent_frame)
 
+        # C2. Visual Control Quick Bar
+        vis_bar = QFrame()
+        vis_bar.setObjectName("PipPanel")
+        vl = QHBoxLayout(vis_bar)
+        vl.setContentsMargins(10, 5, 10, 5)
+        vl.setSpacing(6)
+
+        self.capture_btn = QPushButton("CAPTURE SCREENSHOT")
+        self.capture_btn.clicked.connect(self._on_capture_screenshot)
+        vl.addWidget(self.capture_btn)
+
+        self.test_vision_btn = QPushButton("TEST VISION")
+        self.test_vision_btn.clicked.connect(self._on_test_vision)
+        vl.addWidget(self.test_vision_btn)
+
+        self.show_ptr_btn = QPushButton("SHOW POINTER")
+        self.show_ptr_btn.clicked.connect(lambda: self._toggle_pointer(True))
+        vl.addWidget(self.show_ptr_btn)
+
+        self.hide_ptr_btn = QPushButton("HIDE POINTER")
+        self.hide_ptr_btn.clicked.connect(lambda: self._toggle_pointer(False))
+        vl.addWidget(self.hide_ptr_btn)
+
+        self.vision_status_label = QLabel("VISION: READY")
+        vl.addWidget(self.vision_status_label)
+        vl.addStretch()
+        root.addWidget(vis_bar)
+
         # Main Splitter: Left (Visual Feedback + Preview) | Right (Steps + Settings)
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
@@ -197,6 +227,7 @@ class AgentControlScreen(QWidget):
         self.pointer_label = QLabel("POINTER: (640, 400) | STATE: idle | OVERLAY: ACTIVE")
         self.action_label = QLabel("CURRENT ACTION: Idle  |  LAST: (none)")
         self.obs_telemetry_label = QLabel("OBSERVATION: DOM+AX | ELEMENTS: 0 | RECOVERY: 0")
+        self.vision_detail_label = QLabel("TARGET: (none) | COORDS: (-, -) | CONF: - | SHOT: -")
         self.error_label = QLabel("ERRORS: None")
 
         for lbl in (
@@ -205,6 +236,7 @@ class AgentControlScreen(QWidget):
             self.pointer_label,
             self.action_label,
             self.obs_telemetry_label,
+            self.vision_detail_label,
             self.error_label,
         ):
             ll.addWidget(lbl)
@@ -243,6 +275,18 @@ class AgentControlScreen(QWidget):
         self.show_pointer_chk = QCheckBox("Show Agent Pointer Overlay")
         self.show_pointer_chk.setChecked(True)
         fl.addRow("AGENT POINTER:", self.show_pointer_chk)
+
+        self.click_effects_chk = QCheckBox("Show Click Effects")
+        self.click_effects_chk.setChecked(True)
+        fl.addRow("CLICK EFFECTS:", self.click_effects_chk)
+
+        self.pointer_trail_chk = QCheckBox("Show Pointer Trail")
+        self.pointer_trail_chk.setChecked(True)
+        fl.addRow("POINTER TRAIL:", self.pointer_trail_chk)
+
+        self.vision_provider_combo = QComboBox()
+        self.vision_provider_combo.addItems(["auto", "gemini", "ollama", "openai"])
+        fl.addRow("VISION PROVIDER:", self.vision_provider_combo)
 
         self.pointer_speed_combo = QComboBox()
         self.pointer_speed_combo.addItems(["slow", "normal", "fast"])
@@ -308,11 +352,18 @@ class AgentControlScreen(QWidget):
         self.session_combo.setCurrentText(cfg.default_browser_session)
         self.vision_enabled_chk.setChecked(cfg.vision_enabled)
         self.ocr_enabled_chk.setChecked(cfg.ocr_enabled)
+        self.click_effects_chk.setChecked(cfg.show_click_effects)
+        self.pointer_trail_chk.setChecked(cfg.show_pointer_trail)
+        self.vision_provider_combo.setCurrentText(cfg.vision_provider)
         self._apply_settings_to_engine(cfg)
 
     def _apply_settings_to_engine(self, cfg: BrowserConfigSettings) -> None:
         self._engine.set_pointer_speed(cfg.pointer_animation_speed)
         self._engine.set_timeout_ms(cfg.navigation_timeout_ms)
+        self._engine.set_pointer_effects(
+            show_click_effects=cfg.show_click_effects,
+            show_trail=cfg.show_pointer_trail,
+        )
         self._engine._vision_enabled = cfg.vision_enabled
         self._engine._ocr_enabled = cfg.ocr_enabled
         if not self._engine.status_snapshot().running:
@@ -356,6 +407,9 @@ class AgentControlScreen(QWidget):
             cdp_url=existing.cdp_url,
             vision_enabled=self.vision_enabled_chk.isChecked(),
             ocr_enabled=self.ocr_enabled_chk.isChecked(),
+            vision_provider=self.vision_provider_combo.currentText(),
+            show_click_effects=self.click_effects_chk.isChecked(),
+            show_pointer_trail=self.pointer_trail_chk.isChecked(),
         )
         if self._config_manager is not None:
             self._config_manager.save_browser_settings(updated)
@@ -383,6 +437,64 @@ class AgentControlScreen(QWidget):
 
         worker.finished_op.connect(_done)
         worker.start()
+
+    def _toggle_pointer(self, enabled: bool) -> None:
+        self.show_pointer_chk.setChecked(enabled)
+        self._engine._pointer_enabled = enabled
+        if self._engine.status_snapshot().running:
+            self._run_bg(lambda: self._engine.set_pointer_enabled(enabled))
+        else:
+            self.refresh_from_engine()
+
+    def _on_capture_screenshot(self) -> None:
+        def _cap() -> dict[str, Any]:
+            art = self._engine.capture_viewport_screenshot(action_step="gui_manual")
+            return art.to_dict()
+
+        def _done(data: dict[str, Any]) -> None:
+            path = str(data.get("file_path", ""))
+            if path:
+                self._render_preview_pixmap(path)
+            self.vision_detail_label.setText(
+                f"TARGET: (manual capture) | COORDS: (-, -) | CONF: - | SHOT: {data.get('capture_timestamp', '-')}"
+            )
+
+        self._run_bg(_cap, on_ok=_done)
+
+    def _on_test_vision(self) -> None:
+        from browser.visual_reasoner import VisualReasoningEngine
+
+        if self._router is None:
+            self.vision_status_label.setText("VISION: NO ROUTER ATTACHED")
+            return
+
+        def _run_v() -> dict[str, Any]:
+            art = self._engine.capture_viewport_screenshot(action_step="gui_test_vision")
+            reasoner = VisualReasoningEngine(self._router, self._engine.screenshot_engine)
+            res = reasoner.analyze_viewport(
+                task_objective="Identify the primary visible interactive controls and text on this page.",
+                artifact=art,
+                preferred_provider=self.vision_provider_combo.currentText(),
+            )
+            return {"art": art.to_dict(), "res": res}
+
+        def _done(payload: dict[str, Any]) -> None:
+            art = payload["art"]
+            res = payload["res"]
+            if art.get("file_path"):
+                self._render_preview_pixmap(str(art["file_path"]))
+            if not res.success or res.decision is None:
+                self.vision_status_label.setText(f"VISION: {res.error}")
+                return
+            d = res.decision
+            self.vision_status_label.setText(
+                f"VISION: {res.provider_name.upper()} ({res.model_name}) | {res.duration_ms}ms"
+            )
+            self.vision_detail_label.setText(
+                f"TARGET: {d.identified_target or d.target_type} | COORDS: ({res.viewport_x}, {res.viewport_y}) | CONF: {d.confidence:.2f} | SHOT: {art.get('capture_timestamp', '-')}"
+            )
+
+        self._run_bg(_run_v, on_ok=_done)
 
     def _on_start_browser(self) -> None:
         visible = self.window_mode_combo.currentText() == "Visible"

@@ -62,6 +62,15 @@ class BrowserConfigSettings:
     cdp_url: str = ""
     vision_enabled: bool = True
     ocr_enabled: bool = True
+    vision_provider: str = "auto"
+    vision_model: str = ""
+    screenshot_quality: str = "high"
+    max_image_width: int = 1280
+    max_image_height: int = 800
+    vision_timeout_s: float = 20.0
+    confidence_threshold: float = 0.55
+    show_click_effects: bool = True
+    show_pointer_trail: bool = True
 
 
 @dataclass
@@ -645,6 +654,15 @@ class ConfigManager:
             cdp_url=str(b.get("cdp_url", defaults.cdp_url)).strip(),
             vision_enabled=bool(b.get("vision_enabled", defaults.vision_enabled)),
             ocr_enabled=bool(b.get("ocr_enabled", defaults.ocr_enabled)),
+            vision_provider=str(b.get("vision_provider", defaults.vision_provider)).strip().lower() or "auto",
+            vision_model=str(b.get("vision_model", defaults.vision_model)).strip(),
+            screenshot_quality=str(b.get("screenshot_quality", defaults.screenshot_quality)).strip().lower() or "high",
+            max_image_width=max(480, min(1920, int(b.get("max_image_width", defaults.max_image_width)))),
+            max_image_height=max(360, min(1200, int(b.get("max_image_height", defaults.max_image_height)))),
+            vision_timeout_s=max(5.0, min(60.0, float(b.get("vision_timeout_s", defaults.vision_timeout_s)))),
+            confidence_threshold=max(0.1, min(0.99, float(b.get("confidence_threshold", defaults.confidence_threshold)))),
+            show_click_effects=bool(b.get("show_click_effects", defaults.show_click_effects)),
+            show_pointer_trail=bool(b.get("show_pointer_trail", defaults.show_pointer_trail)),
         )
 
     def save_browser_settings(self, cfg: BrowserConfigSettings) -> None:

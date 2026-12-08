@@ -288,6 +288,41 @@ def analyze_screenshot(
     }
 
 
+def get_vision_capabilities() -> dict[str, Any]:
+    """Report actual availability of local visual region detection and OCR."""
+    pil_ok = Image is not None and np is not None
+    ocr_ok = False
+    ocr_err = ""
+    try:
+        proc = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "[Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null; "
+                "$e = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); "
+                "if ($null -eq $e) { exit 2 } else { Write-Output $e.RecognizerLanguage.LanguageTag }",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+            check=False,
+        )
+        ocr_ok = proc.returncode == 0 and bool((proc.stdout or "").strip())
+        if not ocr_ok:
+            ocr_err = (proc.stderr or "Windows.Media.Ocr unavailable").strip()
+    except Exception as exc:
+        ocr_err = str(exc)
+
+    return {
+        "vision_available": bool(pil_ok),
+        "ocr_available": bool(ocr_ok),
+        "ocr_engine": "Windows.Media.Ocr" if ocr_ok else "unavailable",
+        "region_detector": "Pillow+NumPy" if pil_ok else "unavailable",
+        "error": ocr_err,
+    }
+
+
 def find_visual_target(
     query: str,
     vision_data: dict[str, Any],

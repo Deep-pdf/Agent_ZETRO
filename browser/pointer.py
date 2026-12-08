@@ -1,14 +1,12 @@
 """Visible ZETRO browser-side agent pointer overlay (isolated CSS namespace).
 
-This module renders an animated Pip-Boy-themed pointer and target highlight
-inside the dedicated Chromium page. It NEVER moves the user's native Windows
-mouse cursor and gracefully falls back to GUI pointer telemetry if a page
-enforces strict Content Security Policy (CSP).
+Renders an animated Pip-Boy pointer INSIDE the dedicated browser window,
+following real Playwright mouse movements with pointer trail, hover glow,
+click ripple, typing badge, and waiting spinner. Never moves the OS cursor.
 """
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 SPEED_DURATION_MS: dict[str, int] = {
@@ -17,8 +15,6 @@ SPEED_DURATION_MS: dict[str, int] = {
     "fast": 90,
 }
 
-# Self-contained browser overlay script injected via add_init_script / evaluate.
-# Uses a unique #zetro-agent-pointer-root namespace with pointer-events: none.
 _OVERLAY_BOOTSTRAP_JS = r"""
 (() => {
   if (window.__zetroPointerInstalled) return true;
@@ -43,12 +39,27 @@ _OVERLAY_BOOTSTRAP_JS = r"""
       #${ROOT_ID} .zetro-ptr-highlight {
         position: fixed !important;
         pointer-events: none !important;
-        border: 2px solid #33ff66 !important;
-        background: rgba(51, 255, 102, 0.10) !important;
-        box-shadow: 0 0 12px rgba(51, 255, 102, 0.45) !important;
+        border: 2px solid #00f5d4 !important;
+        background: rgba(0, 245, 212, 0.12) !important;
+        box-shadow: 0 0 12px rgba(0, 245, 212, 0.45) !important;
         border-radius: 4px !important;
         opacity: 0 !important;
         transition: all 140ms ease-out !important;
+      }
+      #${ROOT_ID} .zetro-ptr-trail-dot {
+        position: fixed !important;
+        left: 0 !important;
+        top: 0 !important;
+        width: 8px !important;
+        height: 8px !important;
+        margin-left: -4px !important;
+        margin-top: -4px !important;
+        border-radius: 50% !important;
+        background: #00f5d4 !important;
+        box-shadow: 0 0 6px #33ff66 !important;
+        pointer-events: none !important;
+        opacity: 0 !important;
+        transition: opacity 380ms ease-out !important;
       }
       #${ROOT_ID} .zetro-ptr-cursor {
         position: fixed !important;
@@ -60,16 +71,16 @@ _OVERLAY_BOOTSTRAP_JS = r"""
         margin-top: -4px !important;
         pointer-events: none !important;
         transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1) !important;
-        filter: drop-shadow(0 0 6px rgba(51, 255, 102, 0.85)) !important;
+        filter: drop-shadow(0 0 8px rgba(0, 245, 212, 0.9)) !important;
       }
       #${ROOT_ID} .zetro-ptr-ring {
         position: fixed !important;
         left: 0 !important;
         top: 0 !important;
-        width: 34px !important;
-        height: 34px !important;
-        margin-left: -17px !important;
-        margin-top: -17px !important;
+        width: 36px !important;
+        height: 36px !important;
+        margin-left: -18px !important;
+        margin-top: -18px !important;
         border-radius: 50% !important;
         border: 2px solid #33ff66 !important;
         opacity: 0 !important;
@@ -81,7 +92,7 @@ _OVERLAY_BOOTSTRAP_JS = r"""
         top: 0 !important;
         padding: 2px 7px !important;
         border-radius: 3px !important;
-        background: rgba(8, 22, 12, 0.92) !important;
+        background: rgba(6, 18, 12, 0.92) !important;
         border: 1px solid #33ff66 !important;
         color: #33ff66 !important;
         font-family: Consolas, monospace !important;
@@ -93,13 +104,18 @@ _OVERLAY_BOOTSTRAP_JS = r"""
         transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1) !important;
       }
       @keyframes zetroClickPulse {
-        0% { transform: scale(0.4); opacity: 0.95; }
-        100% { transform: scale(1.7); opacity: 0; }
+        0% { transform: scale(0.4); opacity: 0.98; }
+        100% { transform: scale(1.85); opacity: 0; }
+      }
+      @keyframes zetroHoverGlow {
+        0% { transform: scale(0.8); opacity: 0.75; }
+        50% { transform: scale(1.1); opacity: 0.45; }
+        100% { transform: scale(0.8); opacity: 0.75; }
       }
       @keyframes zetroWaitSpin {
-        0% { transform: scale(0.85); opacity: 0.8; }
-        50% { transform: scale(1.15); opacity: 0.35; }
-        100% { transform: scale(0.85); opacity: 0.8; }
+        0% { transform: scale(0.85); opacity: 0.85; }
+        50% { transform: scale(1.2); opacity: 0.35; }
+        100% { transform: scale(0.85); opacity: 0.85; }
       }
     `;
     (document.head || document.documentElement).appendChild(style);
@@ -116,15 +132,22 @@ _OVERLAY_BOOTSTRAP_JS = r"""
     root.setAttribute('aria-hidden', 'true');
     root.innerHTML = `
       <div class="zetro-ptr-highlight"></div>
+      <div class="zetro-ptr-trail-dot"></div>
+      <div class="zetro-ptr-trail-dot"></div>
+      <div class="zetro-ptr-trail-dot"></div>
       <div class="zetro-ptr-ring"></div>
       <svg class="zetro-ptr-cursor" viewBox="0 0 28 28" xmlns="http://www.w3.org/2000/svg">
-        <polygon points="3,2 22,12 13,15 10,24" fill="#33ff66" stroke="#06220e" stroke-width="2"/>
+        <polygon points="3,2 22,12 13,15 10,24" fill="#33ff66" stroke="#00f5d4" stroke-width="1.8"/>
       </svg>
       <div class="zetro-ptr-badge">ZETRO</div>
     `;
     host.appendChild(root);
     return root;
   }
+
+  let trailIdx = 0;
+  let lastX = 640;
+  let lastY = 400;
 
   window.__zetroUpdatePointer = function(payload) {
     const root = ensureRoot();
@@ -133,12 +156,27 @@ _OVERLAY_BOOTSTRAP_JS = r"""
     const ring = root.querySelector('.zetro-ptr-ring');
     const badge = root.querySelector('.zetro-ptr-badge');
     const hl = root.querySelector('.zetro-ptr-highlight');
+    const dots = root.querySelectorAll('.zetro-ptr-trail-dot');
 
     const x = Number(payload.x || 0);
     const y = Number(payload.y || 0);
     const dur = Number(payload.durationMs || 220);
     const state = String(payload.state || 'idle');
     const label = String(payload.label || 'ZETRO');
+    const showClick = payload.showClickEffects !== false;
+    const showTrail = payload.showTrail !== false;
+
+    if (showTrail && dots.length > 0 && (Math.abs(x - lastX) > 4 || Math.abs(y - lastY) > 4)) {
+      const dot = dots[trailIdx % dots.length];
+      trailIdx++;
+      dot.style.transform = `translate3d(${lastX}px, ${lastY}px, 0)`;
+      dot.style.opacity = '0.75';
+      setTimeout(() => { dot.style.opacity = '0'; }, 60);
+    } else if (!showTrail) {
+      dots.forEach(d => { d.style.opacity = '0'; });
+    }
+    lastX = x;
+    lastY = y;
 
     cursor.style.transition = `transform ${dur}ms cubic-bezier(0.22, 1, 0.36, 1)`;
     badge.style.transition = `transform ${dur}ms cubic-bezier(0.22, 1, 0.36, 1)`;
@@ -148,7 +186,8 @@ _OVERLAY_BOOTSTRAP_JS = r"""
 
     const colors = {
       idle: '#33ff66',
-      moving: '#33ff66',
+      moving: '#00f5d4',
+      hovering: '#00f5d4',
       clicking: '#88ffaa',
       typing: '#ffd166',
       waiting: '#66d9ff',
@@ -158,13 +197,18 @@ _OVERLAY_BOOTSTRAP_JS = r"""
     badge.style.borderColor = accent;
     badge.style.color = accent;
 
-    if (state === 'clicking') {
+    if (state === 'clicking' && showClick) {
       ring.style.left = `${x}px`;
       ring.style.top = `${y}px`;
       ring.style.borderColor = accent;
       ring.style.animation = 'none';
       void ring.offsetWidth;
       ring.style.animation = 'zetroClickPulse 380ms ease-out 1';
+    } else if (state === 'hovering') {
+      ring.style.left = `${x}px`;
+      ring.style.top = `${y}px`;
+      ring.style.borderColor = accent;
+      ring.style.animation = 'zetroHoverGlow 900ms ease-in-out infinite';
     } else if (state === 'waiting') {
       ring.style.left = `${x}px`;
       ring.style.top = `${y}px`;
@@ -215,12 +259,10 @@ def update_pointer_overlay(
     label: str = "ZETRO",
     speed: str = "normal",
     box: dict[str, float] | None = None,
+    show_click_effects: bool = True,
+    show_trail: bool = True,
 ) -> bool:
-    """Inject (if needed) and update the ZETRO pointer overlay on `page`.
-
-    Returns True if browser-side overlay updated, or False if blocked (e.g. strict CSP)
-    so callers can rely on the GUI fallback telemetry.
-    """
+    """Inject (if needed) and update the ZETRO pointer overlay on `page`."""
     duration_ms = SPEED_DURATION_MS.get((speed or "normal").lower(), 220)
     payload = {
         "x": round(float(x), 1),
@@ -229,12 +271,14 @@ def update_pointer_overlay(
         "label": label[:32],
         "durationMs": duration_ms,
         "box": box,
+        "showClickEffects": bool(show_click_effects),
+        "showTrail": bool(show_trail),
     }
     try:
         installed = page.evaluate("() => Boolean(window.__zetroUpdatePointer)")
         if not installed:
             page.evaluate(_OVERLAY_BOOTSTRAP_JS)
-        ok = page.evaluate(f"(p) => window.__zetroUpdatePointer(p)", payload)
+        ok = page.evaluate("(p) => window.__zetroUpdatePointer(p)", payload)
         return bool(ok)
     except Exception:
         return False

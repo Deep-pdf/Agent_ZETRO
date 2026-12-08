@@ -115,6 +115,7 @@ OPERATION_ALLOWED_TOOLS: dict[str, tuple[str, ...]] = {
         "browser_read_page",
         "browser_inspect",
         "browser_observe",
+        "browser_play_media",
         "browser_action",
         "browser_find_text",
         "browser_extract_links",

@@ -74,6 +74,11 @@ class GroqProvider(BaseProvider):
         """Return True only when the selected Groq model supports native tool calling."""
         return is_groq_tool_capable_model(self._model)
 
+    def supports_vision(self) -> bool:
+        """Groq only supports image inputs on dedicated vision models."""
+        low = (self._model or "").strip().lower()
+        return any(tok in low for tok in ("vision", "llama-4"))
+
     def _get_client(self) -> Any:
         if not self._api_key:
             raise ProviderError(
