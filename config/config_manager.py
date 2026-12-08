@@ -57,6 +57,11 @@ class BrowserConfigSettings:
     navigation_timeout_ms: int = 12000
     default_browser_session: str = "isolated"
     download_directory: str = ""
+    selected_browser: str = "chromium"
+    profile_dir: str = ""
+    cdp_url: str = ""
+    vision_enabled: bool = True
+    ocr_enabled: bool = True
 
 
 @dataclass
@@ -635,6 +640,11 @@ class ConfigManager:
             ).strip()
             or "isolated",
             download_directory=str(b.get("download_directory", defaults.download_directory)).strip(),
+            selected_browser=str(b.get("selected_browser", defaults.selected_browser)).strip().lower() or "chromium",
+            profile_dir=str(b.get("profile_dir", defaults.profile_dir)).strip(),
+            cdp_url=str(b.get("cdp_url", defaults.cdp_url)).strip(),
+            vision_enabled=bool(b.get("vision_enabled", defaults.vision_enabled)),
+            ocr_enabled=bool(b.get("ocr_enabled", defaults.ocr_enabled)),
         )
 
     def save_browser_settings(self, cfg: BrowserConfigSettings) -> None:

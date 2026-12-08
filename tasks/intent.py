@@ -114,6 +114,8 @@ OPERATION_ALLOWED_TOOLS: dict[str, tuple[str, ...]] = {
         "browser_refresh",
         "browser_read_page",
         "browser_inspect",
+        "browser_observe",
+        "browser_action",
         "browser_find_text",
         "browser_extract_links",
         "browser_take_screenshot",
@@ -187,7 +189,7 @@ def classify_filesystem_intent(request_text: str) -> IntentClassification:
     has_url = bool(re.search(r"https?://", low))
     has_site_search = bool(
         re.search(
-            r"\bopen\s+(?:google|youtube|bing|duckduckgo|github|wikipedia|reddit|amazon)\b",
+            r"\bopen\s+(?:google|youtube|pinterest|bing|duckduckgo|github|wikipedia|reddit|amazon)\b",
             low,
         )
     )

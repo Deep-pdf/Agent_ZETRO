@@ -196,9 +196,17 @@ class AgentControlScreen(QWidget):
         self.url_label.setWordWrap(True)
         self.pointer_label = QLabel("POINTER: (640, 400) | STATE: idle | OVERLAY: ACTIVE")
         self.action_label = QLabel("CURRENT ACTION: Idle  |  LAST: (none)")
+        self.obs_telemetry_label = QLabel("OBSERVATION: DOM+AX | ELEMENTS: 0 | RECOVERY: 0")
         self.error_label = QLabel("ERRORS: None")
 
-        for lbl in (self.title_label, self.url_label, self.pointer_label, self.action_label, self.error_label):
+        for lbl in (
+            self.title_label,
+            self.url_label,
+            self.pointer_label,
+            self.action_label,
+            self.obs_telemetry_label,
+            self.error_label,
+        ):
             ll.addWidget(lbl)
 
         self.preview_label = QLabel("Live browser preview will appear here when running.")
@@ -245,6 +253,22 @@ class AgentControlScreen(QWidget):
         self.window_mode_combo.addItems(["Visible", "Headless"])
         fl.addRow("WINDOW MODE:", self.window_mode_combo)
 
+        self.browser_combo = QComboBox()
+        self.browser_combo.addItems(["chromium", "firefox", "webkit", "chrome_cdp", "edge_cdp"])
+        fl.addRow("BROWSER ENGINE:", self.browser_combo)
+
+        self.session_combo = QComboBox()
+        self.session_combo.addItems(["isolated", "persistent"])
+        fl.addRow("SESSION MODE:", self.session_combo)
+
+        self.vision_enabled_chk = QCheckBox("Enable Vision Region Fallback")
+        self.vision_enabled_chk.setChecked(True)
+        fl.addRow("VISION ENGINE:", self.vision_enabled_chk)
+
+        self.ocr_enabled_chk = QCheckBox("Enable Local OCR Recognition")
+        self.ocr_enabled_chk.setChecked(True)
+        fl.addRow("LOCAL OCR:", self.ocr_enabled_chk)
+
         self.startup_mode_combo = QComboBox()
         self.startup_mode_combo.addItems(["on_demand", "auto_start"])
         fl.addRow("STARTUP MODE:", self.startup_mode_combo)
@@ -280,14 +304,26 @@ class AgentControlScreen(QWidget):
         self.startup_mode_combo.setCurrentText(cfg.browser_startup_mode)
         self.timeout_spin.setValue(cfg.navigation_timeout_ms)
         self.refresh_spin.setValue(cfg.screenshot_refresh_interval_ms)
+        self.browser_combo.setCurrentText(cfg.selected_browser)
+        self.session_combo.setCurrentText(cfg.default_browser_session)
+        self.vision_enabled_chk.setChecked(cfg.vision_enabled)
+        self.ocr_enabled_chk.setChecked(cfg.ocr_enabled)
         self._apply_settings_to_engine(cfg)
 
     def _apply_settings_to_engine(self, cfg: BrowserConfigSettings) -> None:
         self._engine.set_pointer_speed(cfg.pointer_animation_speed)
         self._engine.set_timeout_ms(cfg.navigation_timeout_ms)
+        self._engine._vision_enabled = cfg.vision_enabled
+        self._engine._ocr_enabled = cfg.ocr_enabled
         if not self._engine.status_snapshot().running:
             self._engine._headless = not cfg.visible_browser_enabled
             self._engine._pointer_enabled = cfg.agent_pointer_enabled
+            self._engine._browser_type = cfg.selected_browser
+            self._engine.set_session_config(
+                session_name=cfg.default_browser_session,
+                profile_dir=cfg.profile_dir,
+                cdp_url=cfg.cdp_url,
+            )
         if self._refresh_timer.isActive():
             self._refresh_timer.setInterval(cfg.screenshot_refresh_interval_ms)
 
@@ -313,8 +349,13 @@ class AgentControlScreen(QWidget):
             pointer_animation_speed=speed,
             screenshot_refresh_interval_ms=refresh_ms,
             navigation_timeout_ms=timeout_ms,
-            default_browser_session=existing.default_browser_session,
+            default_browser_session=self.session_combo.currentText(),
             download_directory=existing.download_directory,
+            selected_browser=self.browser_combo.currentText(),
+            profile_dir=existing.profile_dir,
+            cdp_url=existing.cdp_url,
+            vision_enabled=self.vision_enabled_chk.isChecked(),
+            ocr_enabled=self.ocr_enabled_chk.isChecked(),
         )
         if self._config_manager is not None:
             self._config_manager.save_browser_settings(updated)
@@ -459,7 +500,7 @@ class AgentControlScreen(QWidget):
         snap: BrowserStatusSnapshot = self._engine.status_snapshot()
         state = "ACTIVE" if snap.running else "OFFLINE"
         mode = "HEADLESS" if snap.headless else "VISIBLE"
-        self.conn_status_label.setText(f"BROWSER: {state} | {mode}")
+        self.conn_status_label.setText(f"BROWSER: {snap.browser_type.upper()} | {state} | {mode} | {snap.session_name}")
         self.title_label.setText(f"PAGE TITLE: {snap.title or '(none)'}")
         self.url_label.setText(f"URL: {snap.url or '(none)'}")
 
@@ -469,6 +510,9 @@ class AgentControlScreen(QWidget):
         )
         self.action_label.setText(
             f"CURRENT ACTION: {snap.current_action or 'Idle'}  |  LAST: {snap.last_action or '(none)'}"
+        )
+        self.obs_telemetry_label.setText(
+            f"OBSERVATION: {snap.observation_mode} | ELEMENTS: {snap.detected_elements_count} | RECOVERY: {snap.recovery_attempts}"
         )
         if snap.last_error:
             self.error_label.setText(f"ERRORS: {snap.last_error}")

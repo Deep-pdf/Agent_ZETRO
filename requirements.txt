@@ -22,3 +22,4 @@ pyttsx3>=2.90
 # Planned future phase dependencies (uncomment as each module is implemented):
 # pyautogui>=0.9.54      # Desktop automation
 playwright>=1.45.0     # Phase 23: Browser automation
+pillow>=10.0.0         # Phase 23.2: Vision Engine screenshot analysis

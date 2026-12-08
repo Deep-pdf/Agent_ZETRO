@@ -285,22 +285,23 @@ class TaskPlanner:
         # 0b. Deterministic explicit-URL or named-site browser task
         if op_spec.operation == FilesystemIntent.BROWSER_TASK:
             site_map = {
-                "google": ("https://www.google.com", "textarea[name='q'], input[name='q']"),
-                "youtube": ("https://www.youtube.com", "input[name='search_query'], input#search, [role='combobox']"),
-                "bing": ("https://www.bing.com", "input[name='q'], textarea[name='q']"),
-                "duckduckgo": ("https://duckduckgo.com", "input[name='q']"),
-                "wikipedia": ("https://www.wikipedia.org", "input[name='search']"),
-                "github": ("https://github.com", "input[name='q']"),
+                "google": "https://www.google.com",
+                "youtube": "https://www.youtube.com",
+                "pinterest": "https://www.pinterest.com",
+                "bing": "https://www.bing.com",
+                "duckduckgo": "https://duckduckgo.com",
+                "wikipedia": "https://www.wikipedia.org",
+                "github": "https://github.com",
             }
             site_search_m = re.search(
-                r"\bopen\s+(google|youtube|bing|duckduckgo|wikipedia|github)\b.*?\bsearch\s+(?:for\s+)?(.+?)(?:,\s*(?:and\s+)?(?:tell|return|give|show|extract|summarize|list)|\.|$)",
+                r"\bopen\s+(google|youtube|pinterest|bing|duckduckgo|wikipedia|github)\b.*?\bsearch\s+(?:for\s+)?(.+?)(?:,\s*(?:and\s+)?(?:tell|return|give|show|extract|summarize|list)|\.|$)",
                 text,
                 re.IGNORECASE,
             )
             if site_search_m:
                 site_key = site_search_m.group(1).lower()
                 query_str = site_search_m.group(2).strip(" .,'\"")
-                site_url, search_sel = site_map[site_key]
+                site_url = site_map[site_key]
                 return TaskPlan(
                     task_id=task_id,
                     original_request=text,

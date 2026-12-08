@@ -190,6 +190,46 @@ def register_browser_tools(
         except (BrowserError, BrowserSecurityError, Exception) as exc:
             return _fail(exc)
 
+    def _tool_browser_observe(
+        include_vision: bool = False,
+        run_ocr: bool = False,
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            data = _engine().observe_page(
+                include_vision=bool(include_vision),
+                run_ocr=bool(run_ocr),
+            )
+            return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_action(
+        action: str,
+        target: str | None = "",
+        text: str | None = "",
+        url: str | None = "",
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            from browser.resolver import UniversalActionResolver
+
+            resolver = UniversalActionResolver(_engine())
+            res = resolver.execute(
+                action,
+                {
+                    "target": target or "",
+                    "text": text or "",
+                    "value": text or "",
+                    "url": url or "",
+                },
+            )
+            if not res.success:
+                return ToolResult(success=False, error=redact_browser_secrets(res.error or "Action failed"))
+            return ToolResult(success=True, output=_sanitize_output(res.output))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
     def _tool_browser_find_text(
         query: str,
         permission_manager: Any = None,
@@ -422,6 +462,30 @@ def register_browser_tools(
             operation_type=FileOperation.NONE,
             path_arg_name=None,
             handler=_tool_browser_inspect,
+        ),
+        ToolSpec(
+            name="browser_observe",
+            description="Observe normalized page structure (DOM, Shadow DOM, accessibility, concepts) with optional Vision+OCR.",
+            parameters=(
+                ToolParameter("include_vision", bool, required=False, description="Capture screenshot and detect visual UI regions", default=False),
+                ToolParameter("run_ocr", bool, required=False, description="Run local OCR on captured screenshot", default=False),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_observe,
+        ),
+        ToolSpec(
+            name="browser_action",
+            description="Execute an abstract browser action (CLICK_ELEMENT, ENTER_TEXT, REPLACE_TEXT, OBSERVE_PAGE, etc.) via UniversalActionResolver.",
+            parameters=(
+                ToolParameter("action", str, required=True, description="Abstract action name"),
+                ToolParameter("target", str, required=False, description="Optional target element/label/selector", default=""),
+                ToolParameter("text", str, required=False, description="Optional text or value", default=""),
+                ToolParameter("url", str, required=False, description="Optional URL", default=""),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_action,
         ),
         ToolSpec(
             name="browser_find_text",

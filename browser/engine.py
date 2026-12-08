@@ -10,6 +10,12 @@ import queue
 import threading
 from typing import Any, Callable
 
+from browser.adapters import (
+    BrowserAdapterError,
+    detect_available_adapters,
+    get_browser_adapter,
+)
+from browser.observer import observe_page_sync
 from browser.pointer import (
     SPEED_DURATION_MS,
     get_pointer_init_script,
@@ -22,6 +28,7 @@ from browser.security import (
     redact_browser_secrets,
     validate_browser_url,
 )
+from browser.vision import analyze_screenshot, find_visual_target
 
 
 class BrowserError(RuntimeError):
@@ -58,10 +65,15 @@ class BrowserStatusSnapshot:
     current_action: str = ""
     last_action: str = ""
     csp_fallback: bool = False
+    browser_type: str = "chromium"
+    session_name: str = "default"
+    observation_mode: str = "DOM+AX"
+    detected_elements_count: int = 0
+    recovery_attempts: int = 0
 
 
 class BrowserEngine:
-    """Manages a dedicated visible Playwright Chromium session on a thread-safe worker."""
+    """Manages a dedicated visible Playwright browser session on a thread-safe worker."""
 
     VIEWPORT_WIDTH: int = 1280
     VIEWPORT_HEIGHT: int = 800
@@ -74,6 +86,12 @@ class BrowserEngine:
         executable_path: str = "",
         pointer_enabled: bool = True,
         pointer_speed: str = "normal",
+        browser_type: str = "chromium",
+        session_name: str = "default",
+        profile_dir: str = "",
+        cdp_url: str = "",
+        vision_enabled: bool = True,
+        ocr_enabled: bool = True,
     ) -> None:
         self._headless = bool(headless)
         self._default_timeout_ms = max(2000, int(default_timeout_ms))
@@ -82,6 +100,12 @@ class BrowserEngine:
         self._pointer_speed = (pointer_speed or "normal").lower()
         if self._pointer_speed not in SPEED_DURATION_MS:
             self._pointer_speed = "normal"
+        self._browser_type = (browser_type or "chromium").strip().lower()
+        self._session_name = (session_name or "default").strip() or "default"
+        self._profile_dir = (profile_dir or "").strip()
+        self._cdp_url = (cdp_url or "").strip()
+        self._vision_enabled = bool(vision_enabled)
+        self._ocr_enabled = bool(ocr_enabled)
         self._logger = logging.getLogger("zetro.browser.engine")
 
         self._lock = threading.RLock()
@@ -92,6 +116,7 @@ class BrowserEngine:
         self._pw: Any = None
         self._browser: Any = None
         self._context: Any = None
+        self._owns_browser: bool = True
         self._pages: list[Any] = []
         self._active_idx: int = -1
         self._last_screenshot_path: str = ""
@@ -102,6 +127,9 @@ class BrowserEngine:
         self._current_action: str = ""
         self._last_action: str = ""
         self._csp_fallback: bool = False
+        self._observation_mode: str = "DOM+AX"
+        self._detected_elements_count: int = 0
+        self._recovery_attempts: int = 0
 
     @property
     def headless(self) -> bool:
@@ -136,15 +164,17 @@ class BrowserEngine:
         return fut.result(timeout=timeout_s)
 
     def _shutdown_playwright_sync(self) -> None:
-        for page in list(self._pages):
-            try:
-                if not page.is_closed():
-                    page.close()
-            except Exception:
-                pass
+        if self._owns_browser:
+            for page in list(self._pages):
+                try:
+                    if not page.is_closed():
+                        page.close()
+                except Exception:
+                    pass
         self._pages.clear()
         self._active_idx = -1
-        for obj in (self._context, self._browser, self._pw):
+        objs = (self._context, self._browser, self._pw) if self._owns_browser else (self._pw,)
+        for obj in objs:
             if obj is not None:
                 try:
                     if hasattr(obj, "close"):
@@ -156,6 +186,7 @@ class BrowserEngine:
         self._context = None
         self._browser = None
         self._pw = None
+        self._owns_browser = True
 
     def _ensure_session_sync(self, headless: bool | None = None) -> Any:
         if headless is not None and self._browser is not None and headless != self._headless:
@@ -165,7 +196,7 @@ class BrowserEngine:
         elif headless is not None:
             self._headless = bool(headless)
 
-        if self._browser is None or not self._browser.is_connected():
+        if self._browser is None or (self._context is None) or (self._browser is not None and not self._browser.is_connected()):
             self._shutdown_playwright_sync()
             try:
                 from playwright.sync_api import sync_playwright
@@ -176,26 +207,29 @@ class BrowserEngine:
 
             try:
                 self._pw = sync_playwright().start()
-                launch_kwargs: dict[str, Any] = {"headless": self._headless}
-                if self._executable_path:
-                    launch_kwargs["executable_path"] = self._executable_path
-                self._browser = self._pw.chromium.launch(**launch_kwargs)
-                self._context = self._browser.new_context(
-                    accept_downloads=False,
+                adapter = get_browser_adapter(self._browser_type)
+                browser, context, owns = adapter.launch(
+                    self._pw,
+                    headless=self._headless,
+                    executable_path=self._executable_path,
+                    profile_dir=self._profile_dir,
+                    cdp_url=self._cdp_url,
                     viewport={"width": self.VIEWPORT_WIDTH, "height": self.VIEWPORT_HEIGHT},
                 )
+                self._browser = browser
+                self._context = context
+                self._owns_browser = owns
                 self._context.add_init_script(get_pointer_init_script())
                 self._context.set_default_timeout(self._default_timeout_ms)
-                self._pages = []
-                self._active_idx = -1
+                existing_pages = list(getattr(self._context, "pages", []) or [])
+                self._pages = [p for p in existing_pages if not p.is_closed()] if not owns else []
+                self._active_idx = 0 if self._pages else -1
+            except BrowserAdapterError as exc:
+                self._shutdown_playwright_sync()
+                raise BrowserError(str(exc)) from exc
             except Exception as exc:
                 self._shutdown_playwright_sync()
-                msg = str(exc)
-                if "Executable doesn't exist" in msg or "playwright install" in msg.lower():
-                    raise BrowserError(
-                        "Chromium browser binary is not installed. Run: playwright install chromium"
-                    ) from exc
-                raise BrowserError(f"Failed to launch Chromium ({type(exc).__name__}): {msg}") from exc
+                raise BrowserError(f"Failed to launch {self._browser_type} ({type(exc).__name__}): {exc}") from exc
 
         # Prune closed tabs
         self._pages = [p for p in self._pages if not p.is_closed()]
@@ -238,6 +272,11 @@ class BrowserEngine:
                 current_action=self._current_action,
                 last_action=self._last_action,
                 csp_fallback=self._csp_fallback,
+                browser_type=self._browser_type,
+                session_name=self._session_name,
+                observation_mode=self._observation_mode,
+                detected_elements_count=self._detected_elements_count,
+                recovery_attempts=self._recovery_attempts,
             )
         self._pages = [p for p in self._pages if not p.is_closed()]
         tabs: list[BrowserTabInfo] = []
@@ -276,6 +315,11 @@ class BrowserEngine:
             current_action=self._current_action,
             last_action=self._last_action,
             csp_fallback=self._csp_fallback,
+            browser_type=self._browser_type,
+            session_name=self._session_name,
+            observation_mode=self._observation_mode,
+            detected_elements_count=self._detected_elements_count,
+            recovery_attempts=self._recovery_attempts,
         )
 
     def _clamp_viewport(self, x: float, y: float) -> tuple[float, float]:
@@ -458,6 +502,53 @@ class BrowserEngine:
             "search_candidates": search_candidates,
         }
 
+    def set_browser_type(self, browser_type: str) -> None:
+        cleaned = (browser_type or "chromium").strip().lower()
+        try:
+            get_browser_adapter(cleaned)  # validate without silently switching
+        except BrowserAdapterError as exc:
+            raise BrowserError(str(exc)) from exc
+        if cleaned != self._browser_type:
+            self.close()
+            self._browser_type = cleaned
+
+    def set_session_config(
+        self,
+        *,
+        session_name: str = "default",
+        profile_dir: str = "",
+        cdp_url: str = "",
+    ) -> None:
+        self._session_name = (session_name or "default").strip() or "default"
+        self._profile_dir = (profile_dir or "").strip()
+        self._cdp_url = (cdp_url or "").strip()
+
+    @staticmethod
+    def list_available_browsers() -> list[dict[str, Any]]:
+        return [info.__dict__ for info in detect_available_adapters()]
+
+    def observe_page(
+        self,
+        *,
+        include_vision: bool = False,
+        run_ocr: bool = False,
+    ) -> dict[str, Any]:
+        def _op() -> dict[str, Any]:
+            page = self._active_page_sync()
+            obs = observe_page_sync(
+                page,
+                include_vision=bool(include_vision and self._vision_enabled),
+                run_ocr=bool(run_ocr and self._ocr_enabled),
+            )
+            self._observation_mode = obs.observation_mode
+            self._detected_elements_count = len(obs.elements)
+            if obs.screenshot_path:
+                self._last_screenshot_path = obs.screenshot_path
+            self._last_action = f"Observed page ({obs.observation_mode}, {len(obs.elements)} elements)"
+            return obs.to_dict()
+
+        return self._run_on_worker(_op)
+
     def inspect_page(self) -> dict[str, Any]:
         def _op() -> dict[str, Any]:
             page = self._active_page_sync()
@@ -576,6 +667,16 @@ class BrowserEngine:
                     + ", ".join(c["selector"] for c in search_cands[:4])
                 )
 
+        # F. Nested frames fallback (if element lives inside a child iframe)
+        for frame in getattr(page, "frames", [])[1:]:
+            try:
+                f_loc = frame.locator(target) if looks_css else frame.get_by_text(target, exact=exact)
+                f_vis = self._filter_visible_enabled_sync(f_loc, require_enabled=True)
+                if len(f_vis) == 1:
+                    return f_loc.nth(f_vis[0])
+            except Exception:
+                continue
+
         raise BrowserError(f"Element not found: '{target}'.")
 
     def _locate_with_recovery_sync(
@@ -639,6 +740,11 @@ class BrowserEngine:
                 current_action=self._current_action,
                 last_action=self._last_action,
                 csp_fallback=self._csp_fallback,
+                browser_type=self._browser_type,
+                session_name=self._session_name,
+                observation_mode=self._observation_mode,
+                detected_elements_count=self._detected_elements_count,
+                recovery_attempts=self._recovery_attempts,
             )
         return self._run_on_worker(self._tab_snapshot_sync)
 
@@ -819,9 +925,26 @@ class BrowserEngine:
 
         def _op() -> dict[str, Any]:
             page = self._active_page_sync()
-            loc = self._locate_with_recovery_sync(page, selector_or_text, kind="click", role=role, exact=exact)
-            self._animate_locator_sync(page, loc, "clicking", f"CLICK: {selector_or_text[:18]}")
-            loc.click()
+            try:
+                loc = self._locate_with_recovery_sync(page, selector_or_text, kind="click", role=role, exact=exact)
+                self._animate_locator_sync(page, loc, "clicking", f"CLICK: {selector_or_text[:18]}")
+                loc.click()
+            except BrowserError as dom_err:
+                if not self._vision_enabled or "Ambiguous element" in str(dom_err):
+                    raise
+                # Stage 3 Vision + OCR fallback: fresh screenshot -> OCR/region match -> viewport click
+                self._recovery_attempts += 1
+                obs = observe_page_sync(page, include_vision=True, run_ocr=self._ocr_enabled)
+                if obs.screenshot_path:
+                    self._last_screenshot_path = obs.screenshot_path
+                self._observation_mode = obs.observation_mode
+                self._detected_elements_count = len(obs.elements)
+                vis_hit = find_visual_target(selector_or_text, obs.vision)
+                if vis_hit is None:
+                    raise dom_err
+                cx, cy = self._clamp_viewport(float(vis_hit["cx"]), float(vis_hit["cy"]))
+                self._animate_pointer_sync(page, cx, cy, "clicking", f"VIS-CLICK: {selector_or_text[:14]}")
+                page.mouse.click(cx, cy)
             try:
                 page.wait_for_load_state("domcontentloaded", timeout=3000)
             except Exception:
