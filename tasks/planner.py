@@ -203,10 +203,6 @@ class TaskPlanner:
             "Rules:\n"
             "- Never invent file paths; search first when a file location is not guaranteed.\n"
             "- Pass outputs between steps using placeholders like {{step_1.first_match}}, {{step_2.destination_path}}, {{step_3.content}}, {{step_4.summary}}.\n"
-            "- For browser tasks, understand the user's goal carefully and break it into small, easy, sequential steps:\n"
-            "  1) Always start with browser_open(url='<full https:// URL>', headless=False) — never use about:blank.\n"
-            "  2) Follow with atomic actions in order (browser_inspect, browser_click, browser_type, browser_press_key, browser_scroll, browser_read_page) with explicit dependencies.\n"
-            "  3) For visual/multi-element UI interactions (e.g. picking a search result, playing a video, navigating dynamic menus), use browser_hybrid_agent(objective='<clear sub-goal>', max_steps=8).\n"
             "- Never request shell commands or Python execution.\n"
             f"- Maximum {self._max_steps} steps.\n"
         )
@@ -273,8 +269,6 @@ class TaskPlanner:
         task_id: str,
         request_text: str,
         op_spec: OperationSpec,
-        *,
-        allow_hybrid_fallback: bool = True,
     ) -> TaskPlan | None:
         """Deterministic structured plan builder for well-defined local/cloud workflows."""
         text = request_text.strip()
@@ -505,10 +499,7 @@ class TaskPlanner:
                 )
 
             # General multi-step browser tasks without an explicit URL or simple site-search
-            # pattern fall back to the Hybrid Vision + DOM agent loop when model planning
-            # is disabled or unavailable.
-            if not allow_hybrid_fallback:
-                return None
+            # pattern fall back to the Hybrid Vision + DOM agent loop.
             known_sites = {
                 "gmail": "https://mail.google.com",
                 "youtube": "https://www.youtube.com",
@@ -1053,12 +1044,7 @@ class TaskPlanner:
             (self._prefer_local and getattr(provider, "name", provider_key) == "local")
             or spec.operation in {FilesystemIntent.BROWSER_TASK, FilesystemIntent.WEB_RESEARCH}
         ):
-            fast_det = self._deterministic_plan(
-                task_id,
-                request_text,
-                spec,
-                allow_hybrid_fallback=not allow_model_planning,
-            )
+            fast_det = self._deterministic_plan(task_id, request_text, spec)
             if fast_det is not None:
                 return PlanOutcome(
                     plan=fast_det,
