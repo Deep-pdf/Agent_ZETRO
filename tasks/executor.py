@@ -172,6 +172,7 @@ class TaskExecutor:
         self._router = router
         self._tasks = task_manager
         self._tools = tool_registry
+        setattr(self._tools, "_ai_router", router)
         self._permissions = permission_manager
         self._memory = memory_manager
         self._approvals = approval_coordinator or ApprovalCoordinator()

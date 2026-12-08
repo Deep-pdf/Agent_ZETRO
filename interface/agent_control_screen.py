@@ -298,7 +298,7 @@ class AgentControlScreen(QWidget):
         fl.addRow("WINDOW MODE:", self.window_mode_combo)
 
         self.browser_combo = QComboBox()
-        self.browser_combo.addItems(["chromium", "firefox", "webkit", "chrome_cdp", "edge_cdp"])
+        self.browser_combo.addItems(["chrome_profile", "chromium", "firefox", "webkit", "chrome_cdp", "edge_cdp"])
         fl.addRow("BROWSER ENGINE:", self.browser_combo)
 
         self.session_combo = QComboBox()

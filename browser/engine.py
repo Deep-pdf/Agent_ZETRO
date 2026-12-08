@@ -406,6 +406,13 @@ class BrowserEngine:
         if box and box.get("width", 0) > 0 and box.get("height", 0) > 0:
             tx = float(box["x"]) + float(box["width"]) / 2.0
             ty = float(box["y"]) + float(box["height"]) / 2.0
+            if self._pointer_enabled:
+                mid_x = (self._pointer_x + tx) / 2.0
+                mid_y = (self._pointer_y + ty) / 2.0
+                self._animate_pointer_sync(page, mid_x, mid_y, "moving", "MOVING")
+                page.wait_for_timeout(45)
+                self._animate_pointer_sync(page, tx, ty, "hovering", f"HOVER: {label[:16]}", box=box)
+                page.wait_for_timeout(55)
             self._animate_pointer_sync(page, tx, ty, state, label, box=box)
         else:
             self._animate_pointer_sync(page, self._pointer_x, self._pointer_y, state, label)
@@ -1607,9 +1614,43 @@ _SHARED_ENGINE: BrowserEngine | None = None
 
 
 def get_shared_browser_engine() -> BrowserEngine:
-    """Return the process-wide shared BrowserEngine instance (visible mode by default)."""
+    """Return the process-wide shared BrowserEngine configured from ConfigManager."""
     global _SHARED_ENGINE
     with _SHARED_ENGINE_LOCK:
         if _SHARED_ENGINE is None:
-            _SHARED_ENGINE = BrowserEngine(headless=False)
+            b_type = "chrome_profile"
+            prof_dir = "Profile 2"
+            cdp_url = ""
+            headless = False
+            ptr_enabled = True
+            ptr_speed = "normal"
+            timeout_ms = 12000
+            vis_enabled = True
+            ocr_enabled = True
+            try:
+                from config.config_manager import ConfigManager
+
+                cfg = ConfigManager().to_browser_settings()
+                b_type = cfg.selected_browser or "chrome_profile"
+                prof_dir = cfg.profile_dir or "Profile 2"
+                cdp_url = cfg.cdp_url
+                headless = not cfg.visible_browser_enabled
+                ptr_enabled = cfg.agent_pointer_enabled
+                ptr_speed = cfg.pointer_animation_speed
+                timeout_ms = cfg.navigation_timeout_ms
+                vis_enabled = cfg.vision_enabled
+                ocr_enabled = cfg.ocr_enabled
+            except Exception:
+                pass
+            _SHARED_ENGINE = BrowserEngine(
+                headless=headless,
+                default_timeout_ms=timeout_ms,
+                pointer_enabled=ptr_enabled,
+                pointer_speed=ptr_speed,
+                browser_type=b_type,
+                profile_dir=prof_dir,
+                cdp_url=cdp_url,
+                vision_enabled=vis_enabled,
+                ocr_enabled=ocr_enabled,
+            )
         return _SHARED_ENGINE

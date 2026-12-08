@@ -15,7 +15,7 @@ from browser.screenshot import ScreenshotArtifact, ScreenshotEngine
 from providers.base_provider import BaseProvider, ChatMessage, ImageAttachment, ProviderError
 
 VALID_VISUAL_ACTIONS: frozenset[str] = frozenset(
-    {"CLICK", "TYPE", "FILL", "PRESS_KEY", "SCROLL", "WAIT", "DONE", "LOGIN_REQUIRED", "NONE"}
+    {"CLICK", "TYPE", "FILL", "PRESS_KEY", "SCROLL", "PLAY_MEDIA", "WAIT", "DONE", "LOGIN_REQUIRED", "NONE"}
 )
 
 
@@ -24,6 +24,7 @@ class VisualDecision(BaseModel):
 
     observation_summary: str = Field(min_length=1)
     identified_target: str = ""
+    dom_selector: str = ""
     target_type: str = "none"
     visible_text: str = ""
     bounding_box: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])
@@ -175,12 +176,13 @@ class VisualReasoningEngine:
             "Return ONLY a single valid JSON object (no prose) with keys:\n"
             '  "observation_summary": "<concise description of what is visible on screen>",\n'
             '  "identified_target": "<name/description of target UI element or empty>",\n'
+            '  "dom_selector": "<exact selector from DOM/Accessibility Excerpt if one matches, else empty>",\n'
             '  "target_type": "<search_field|button|link|menu|video_thumbnail|media_control|dialog|navigation_control|text_field|loading_indicator|error_message|login_requirement|none>",\n'
             '  "visible_text": "<exact visible text on or near the target>",\n'
             '  "bounding_box": [x0, y0, x1, y1],\n'
             '  "center_coordinates": [cx, cy],\n'
             '  "confidence": 0.0_to_1.0,\n'
-            '  "intended_action": "<CLICK|TYPE|FILL|PRESS_KEY|SCROLL|WAIT|DONE|LOGIN_REQUIRED|NONE>",\n'
+            '  "intended_action": "<CLICK|TYPE|FILL|PRESS_KEY|SCROLL|PLAY_MEDIA|WAIT|DONE|LOGIN_REQUIRED|NONE>",\n'
             '  "action_text": "<text to type or key to press if applicable>",\n'
             '  "reason": "<why this target/action advances the task>",\n'
             '  "expected_result": "<what should change after this action>",\n'
@@ -322,9 +324,9 @@ def run_visual_step_loop(
         if art is None:
             return {"status": "FAILED", "error": "Screenshot capture unavailable.", "steps": history}
 
-        dom_brief = ", ".join(
-            f"{el.get('concept')}:{el.get('accessible_name') or el.get('selector')}"
-            for el in (obs.get("elements") or [])[:15]
+        dom_brief = "\n".join(
+            f"- [{el.get('concept')}] text={el.get('accessible_name')!r} label={el.get('label')!r} placeholder={el.get('placeholder')!r} selector={el.get('selector')!r} pos=({el.get('x')},{el.get('y')})"
+            for el in (obs.get("elements") or [])[:25]
         )
         vr = reasoner.analyze_viewport(
             task_objective=task_objective,
@@ -343,6 +345,7 @@ def run_visual_step_loop(
             "screenshot_id": art.screenshot_id,
             "action": dec.intended_action,
             "target": dec.identified_target,
+            "dom_selector": dec.dom_selector,
             "vx": vr.viewport_x,
             "vy": vr.viewport_y,
             "confidence": dec.confidence,
@@ -351,24 +354,48 @@ def run_visual_step_loop(
         }
         if dec.intended_action in {"DONE", "LOGIN_REQUIRED"}:
             history.append(step_rec)
-            return {"status": "COMPLETED" if dec.intended_action == "DONE" else "LOGIN_REQUIRED", "steps": history, "summary": dec.observation_summary}
+            return {
+                "status": "COMPLETED" if dec.intended_action == "DONE" else "LOGIN_REQUIRED",
+                "steps": history,
+                "summary": dec.observation_summary,
+                "url": art.url,
+                "title": art.title,
+            }
 
-        # Move visible pointer and execute validated action
+        # Hybrid execution: move visible ZETRO pointer & prefer DOM/AX selector when valid, else coordinate fallback
         if dec.intended_action == "CLICK":
             engine.move_pointer(vr.viewport_x, vr.viewport_y)
-            # Prefer semantic DOM click if accessible target matches, else coordinate click
-            try:
-                engine.click(dec.visible_text or dec.identified_target)
-            except Exception:
+            clicked = False
+            for cand in (dec.dom_selector, dec.visible_text, dec.identified_target):
+                if cand and cand.strip():
+                    try:
+                        engine.click(cand.strip())
+                        clicked = True
+                        break
+                    except Exception:
+                        continue
+            if not clicked:
                 engine.click_at(vr.viewport_x, vr.viewport_y)
         elif dec.intended_action in {"TYPE", "FILL"}:
             engine.move_pointer(vr.viewport_x, vr.viewport_y)
-            engine.click_at(vr.viewport_x, vr.viewport_y)
-            engine.type_text("", dec.action_text or "")
+            focused = False
+            for cand in (dec.dom_selector, dec.identified_target):
+                if cand and cand.strip():
+                    try:
+                        engine.click(cand.strip())
+                        focused = True
+                        break
+                    except Exception:
+                        continue
+            if not focused:
+                engine.click_at(vr.viewport_x, vr.viewport_y)
+            engine.type_text("", dec.action_text or "", clear_first=(dec.intended_action == "FILL"))
         elif dec.intended_action == "PRESS_KEY":
             engine.press_key(dec.action_text or "Enter")
         elif dec.intended_action == "SCROLL":
             engine.scroll(direction="down", amount=550)
+        elif dec.intended_action == "PLAY_MEDIA":
+            engine.play_media(timeout_ms=5000)
 
         # Capture post-action screenshot to verify outcome
         verify_art = engine.capture_viewport_screenshot(action_step=f"verify_{dec.intended_action.lower()}")

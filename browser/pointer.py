@@ -65,13 +65,13 @@ _OVERLAY_BOOTSTRAP_JS = r"""
         position: fixed !important;
         left: 0 !important;
         top: 0 !important;
-        width: 28px !important;
-        height: 28px !important;
-        margin-left: -4px !important;
-        margin-top: -4px !important;
+        width: 36px !important;
+        height: 36px !important;
+        margin-left: -6px !important;
+        margin-top: -6px !important;
         pointer-events: none !important;
-        transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1) !important;
-        filter: drop-shadow(0 0 8px rgba(0, 245, 212, 0.9)) !important;
+        transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+        filter: drop-shadow(0 0 10px rgba(0, 245, 212, 0.95)) !important;
       }
       #${ROOT_ID} .zetro-ptr-ring {
         position: fixed !important;
@@ -135,11 +135,15 @@ _OVERLAY_BOOTSTRAP_JS = r"""
       <div class="zetro-ptr-trail-dot"></div>
       <div class="zetro-ptr-trail-dot"></div>
       <div class="zetro-ptr-trail-dot"></div>
+      <div class="zetro-ptr-trail-dot"></div>
+      <div class="zetro-ptr-trail-dot"></div>
       <div class="zetro-ptr-ring"></div>
-      <svg class="zetro-ptr-cursor" viewBox="0 0 28 28" xmlns="http://www.w3.org/2000/svg">
-        <polygon points="3,2 22,12 13,15 10,24" fill="#33ff66" stroke="#00f5d4" stroke-width="1.8"/>
+      <svg class="zetro-ptr-cursor" viewBox="0 0 36 36" xmlns="http://www.w3.org/2000/svg">
+        <circle cx="14" cy="14" r="10" fill="none" stroke="#00f5d4" stroke-width="1.6" stroke-dasharray="3 2"/>
+        <polygon points="4,3 27,13 16,17 12,29" fill="#00f5d4" stroke="#051b14" stroke-width="2"/>
+        <circle cx="14" cy="14" r="2.2" fill="#ffd166"/>
       </svg>
-      <div class="zetro-ptr-badge">ZETRO</div>
+      <div class="zetro-ptr-badge">ZETRO AGENT</div>
     `;
     host.appendChild(root);
     return root;

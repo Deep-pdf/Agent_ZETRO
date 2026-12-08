@@ -498,6 +498,38 @@ class TaskPlanner:
                     steps=steps,
                 )
 
+            # General multi-step browser tasks without an explicit URL or simple site-search
+            # pattern fall back to the Hybrid Vision + DOM agent loop.
+            return TaskPlan(
+                task_id=task_id,
+                original_request=text,
+                objective=text,
+                steps=[
+                    PlanStep(
+                        step_id=1,
+                        title="Open ZETRO browser session",
+                        operation_type=FilesystemIntent.BROWSER_TASK,
+                        tool_name="browser_open",
+                        arguments={"url": "", "headless": False},
+                        dependencies=[],
+                        expected_result="Browser session opened visibly.",
+                        retry_policy=RetryPolicy(max_retries=self._max_retries),
+                        verification=VerificationSpec(kind="tool_success"),
+                    ),
+                    PlanStep(
+                        step_id=2,
+                        title="Execute task via Hybrid Vision + DOM agent",
+                        operation_type=FilesystemIntent.BROWSER_TASK,
+                        tool_name="browser_hybrid_agent",
+                        arguments={"objective": text, "max_steps": 10},
+                        dependencies=[1],
+                        expected_result="Browser objective completed and verified.",
+                        retry_policy=RetryPolicy(max_retries=self._max_retries),
+                        verification=VerificationSpec(kind="tool_success"),
+                    ),
+                ],
+            )
+
         # 1. Search + Copy + Read + Summarize + Save workflow
         if (
             any(w in low for w in ("find", "search"))

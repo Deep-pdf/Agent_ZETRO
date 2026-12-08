@@ -55,10 +55,10 @@ class BrowserConfigSettings:
     pointer_animation_speed: str = "normal"  # "slow" | "normal" | "fast"
     screenshot_refresh_interval_ms: int = 1500
     navigation_timeout_ms: int = 12000
-    default_browser_session: str = "isolated"
+    default_browser_session: str = "persistent"
     download_directory: str = ""
-    selected_browser: str = "chromium"
-    profile_dir: str = ""
+    selected_browser: str = "chrome_profile"
+    profile_dir: str = "Profile 2"
     cdp_url: str = ""
     vision_enabled: bool = True
     ocr_enabled: bool = True
@@ -649,8 +649,8 @@ class ConfigManager:
             ).strip()
             or "isolated",
             download_directory=str(b.get("download_directory", defaults.download_directory)).strip(),
-            selected_browser=str(b.get("selected_browser", defaults.selected_browser)).strip().lower() or "chromium",
-            profile_dir=str(b.get("profile_dir", defaults.profile_dir)).strip(),
+            selected_browser=str(b.get("selected_browser", defaults.selected_browser)).strip().lower() or "chrome_profile",
+            profile_dir=str(b.get("profile_dir", defaults.profile_dir)).strip() or "Profile 2",
             cdp_url=str(b.get("cdp_url", defaults.cdp_url)).strip(),
             vision_enabled=bool(b.get("vision_enabled", defaults.vision_enabled)),
             ocr_enabled=bool(b.get("ocr_enabled", defaults.ocr_enabled)),

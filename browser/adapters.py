@@ -14,10 +14,14 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import time
 from typing import Any
+import urllib.request
 
 
 class BrowserAdapterError(RuntimeError):
@@ -39,12 +43,42 @@ class BrowserAdapterInfo:
 
 
 SUPPORTED_ADAPTER_IDS: tuple[str, ...] = (
+    "chrome_profile",
     "chromium",
     "firefox",
     "webkit",
     "chrome_cdp",
     "edge_cdp",
 )
+
+
+def find_chrome_profile(email_or_name: str = "soumodeepsantra5@gmail.com") -> tuple[str, str]:
+    """Locate Chrome User Data dir and matching profile directory (e.g. 'Profile 2') from Local State."""
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA", "")
+        user_data = (Path(local) / "Google" / "Chrome" / "User Data") if local else (Path.home() / "AppData" / "Local" / "Google" / "Chrome" / "User Data")
+    else:
+        user_data = Path.home() / ".config" / "google-chrome"
+
+    local_state = user_data / "Local State"
+    needle = (email_or_name or "").strip().lower()
+    if local_state.is_file():
+        try:
+            data = json.loads(local_state.read_text(encoding="utf-8"))
+            info_cache = data.get("profile", {}).get("info_cache", {})
+            if isinstance(info_cache, dict):
+                for prof_dir, meta in info_cache.items():
+                    if not isinstance(meta, dict):
+                        continue
+                    blob = " ".join(
+                        str(meta.get(k, "")).lower()
+                        for k in ("user_name", "name", "gaia_name")
+                    )
+                    if needle and needle in blob:
+                        return str(user_data), str(prof_dir)
+        except Exception:
+            pass
+    return str(user_data), "Default"
 
 
 def _find_system_binary(candidates: tuple[str, ...]) -> str:
@@ -209,6 +243,92 @@ class ChromeCDPAdapter(_CDPAttachAdapter):
     display_name = "Existing Chrome (CDP)"
 
 
+class ChromeProfileAdapter(BrowserAdapter):
+    """Launch or attach to the user's real Google Chrome profile (e.g. Soumodeep Santra / Profile 2)."""
+
+    adapter_id = "chrome_profile"
+    display_name = "Google Chrome (User Profile)"
+
+    @staticmethod
+    def _cdp_ready(endpoint: str) -> bool:
+        try:
+            with urllib.request.urlopen(f"{endpoint.rstrip('/')}/json/version", timeout=1.0) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def launch(
+        self,
+        pw: Any,
+        *,
+        headless: bool,
+        executable_path: str = "",
+        profile_dir: str = "",
+        cdp_url: str = "",
+        viewport: dict[str, int] | None = None,
+    ) -> tuple[Any, Any, bool]:
+        endpoint = (cdp_url or "http://127.0.0.1:9222").strip()
+        if self._cdp_ready(endpoint):
+            browser = pw.chromium.connect_over_cdp(endpoint)
+            contexts = list(getattr(browser, "contexts", []) or [])
+            context = contexts[0] if contexts else browser.new_context(viewport=viewport or {"width": 1280, "height": 800})
+            return browser, context, False
+
+        chrome_bin = executable_path.strip() or _find_system_binary(
+            (
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                "google-chrome",
+                "chrome",
+            )
+        )
+        if not chrome_bin:
+            raise BrowserAdapterError("Google Chrome executable not found on this system.")
+
+        user_data_dir, detected_prof = find_chrome_profile("soumodeepsantra5@gmail.com")
+        prof_name = profile_dir.strip() or detected_prof
+        # If profile_dir was passed as a full path, split into user_data_dir + Default
+        p_obj = Path(prof_name)
+        if p_obj.is_absolute() or "\\" in prof_name or "/" in prof_name:
+            user_data_dir = str(p_obj)
+            prof_name = "Default"
+
+        port = "9222"
+        if ":" in endpoint.rsplit("/", 1)[-1]:
+            port = endpoint.rsplit(":", 1)[-1].strip("/")
+
+        cmd = [
+            chrome_bin,
+            f"--user-data-dir={user_data_dir}",
+            f"--profile-directory={prof_name}",
+            f"--remote-debugging-port={port}",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ]
+        if headless:
+            cmd.append("--headless=new")
+
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 7.0
+        while time.monotonic() < deadline:
+            if self._cdp_ready(endpoint):
+                browser = pw.chromium.connect_over_cdp(endpoint)
+                contexts = list(getattr(browser, "contexts", []) or [])
+                context = contexts[0] if contexts else browser.new_context(viewport=viewport or {"width": 1280, "height": 800})
+                return browser, context, False
+            if proc.poll() is not None:
+                raise BrowserAdapterError(
+                    f"Chrome could not start with profile '{prof_name}' (exit code {proc.returncode}). "
+                    "Close any existing Chrome windows running without --remote-debugging-port=9222 and try again."
+                )
+            time.sleep(0.25)
+
+        raise BrowserAdapterError(
+            f"Timed out waiting for Chrome profile '{prof_name}' CDP endpoint at {endpoint}. "
+            "Close existing Chrome windows and retry so ZETRO can attach to your logged-in Chrome profile."
+        )
+
+
 class EdgeCDPAdapter(_CDPAttachAdapter):
     adapter_id = "edge_cdp"
     display_name = "Existing Edge (CDP)"
@@ -216,6 +336,7 @@ class EdgeCDPAdapter(_CDPAttachAdapter):
 
 
 _ADAPTER_REGISTRY: dict[str, BrowserAdapter] = {
+    "chrome_profile": ChromeProfileAdapter(),
     "chromium": PlaywrightChromiumAdapter(),
     "firefox": PlaywrightFirefoxAdapter(),
     "webkit": PlaywrightWebKitAdapter(),

@@ -60,6 +60,8 @@ def register_browser_tools(
     ) -> ToolResult:
         try:
             raw_url = (url or "").strip()
+            if raw_url.lower() == "about:blank":
+                raw_url = ""
             clean_url = validate_browser_url(raw_url) if raw_url else ""
             data = _engine().open(headless=bool(headless), url=clean_url)
             return ToolResult(success=True, output=_sanitize_output(data))
@@ -83,6 +85,8 @@ def register_browser_tools(
     ) -> ToolResult:
         try:
             raw_url = (url or "").strip()
+            if raw_url.lower() == "about:blank":
+                raw_url = ""
             clean_url = validate_browser_url(raw_url) if raw_url else ""
             data = _engine().new_tab(url=clean_url)
             return ToolResult(success=True, output=_sanitize_output(data))
@@ -214,6 +218,40 @@ def register_browser_tools(
         try:
             data = _engine().play_media(timeout_ms=int(timeout_ms))
             return ToolResult(success=True, output=_sanitize_output(data))
+        except (BrowserError, BrowserSecurityError, Exception) as exc:
+            return _fail(exc)
+
+    def _tool_browser_hybrid_agent(
+        objective: str,
+        start_url: str | None = "",
+        max_steps: int = 8,
+        permission_manager: Any = None,
+    ) -> ToolResult:
+        try:
+            from browser.visual_reasoner import VisualReasoningEngine, run_visual_step_loop
+
+            eng = _engine()
+            raw_url = (start_url or "").strip()
+            if raw_url:
+                clean_url = validate_browser_url(raw_url)
+                eng.open(headless=eng.headless, url=clean_url)
+            elif not eng.status_snapshot().running:
+                eng.open(headless=eng.headless, url="")
+
+            router = getattr(registry, "_ai_router", None)
+            if router is None:
+                return ToolResult(success=False, error="No AI router attached for hybrid vision reasoning.")
+
+            reasoner = VisualReasoningEngine(router, eng.screenshot_engine)
+            res = run_visual_step_loop(
+                eng,
+                reasoner,
+                task_objective=objective,
+                max_iterations=max(1, min(int(max_steps), 12)),
+            )
+            if res.get("status") in {"FAILED", "TIMEOUT"}:
+                return ToolResult(success=False, error=str(res.get("error") or res.get("status")))
+            return ToolResult(success=True, output=_sanitize_output(res))
         except (BrowserError, BrowserSecurityError, Exception) as exc:
             return _fail(exc)
 
@@ -496,6 +534,18 @@ def register_browser_tools(
             operation_type=FileOperation.NONE,
             path_arg_name=None,
             handler=_tool_browser_play_media,
+        ),
+        ToolSpec(
+            name="browser_hybrid_agent",
+            description="Run a closed-loop Hybrid Vision + DOM browser agent (screenshot + DOM -> AI decision -> visible pointer -> verify) for multi-step web tasks.",
+            parameters=(
+                ToolParameter("objective", str, required=True, description="User task objective to accomplish in the browser"),
+                ToolParameter("start_url", str, required=False, description="Optional initial URL to open", default=""),
+                ToolParameter("max_steps", int, required=False, description="Maximum hybrid observe-act-verify cycles", default=8),
+            ),
+            operation_type=FileOperation.NONE,
+            path_arg_name=None,
+            handler=_tool_browser_hybrid_agent,
         ),
         ToolSpec(
             name="browser_action",
