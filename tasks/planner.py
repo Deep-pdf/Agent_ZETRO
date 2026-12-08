@@ -498,62 +498,14 @@ class TaskPlanner:
                     steps=steps,
                 )
 
-            # General multi-step browser tasks without an explicit URL or simple site-search
-            # pattern fall back to the Hybrid Vision + DOM agent loop.
-            known_sites = {
-                "gmail": "https://mail.google.com",
-                "youtube": "https://www.youtube.com",
-                "pinterest": "https://www.pinterest.com",
-                "amazon": "https://www.amazon.com",
-                "flipkart": "https://www.flipkart.com",
-                "github": "https://github.com",
-                "wikipedia": "https://www.wikipedia.org",
-                "reddit": "https://www.reddit.com",
-                "linkedin": "https://www.linkedin.com",
-                "whatsapp": "https://web.whatsapp.com",
-                "chatgpt": "https://chatgpt.com",
-                "instagram": "https://www.instagram.com",
-                "facebook": "https://www.facebook.com",
-                "twitter": "https://x.com",
-                "google": "https://www.google.com",
-            }
-            start_url = ""
-            if not any(w in low for w in ("current tab", "current page", "already open")):
-                for site_name, site_href in known_sites.items():
-                    if re.search(rf"\b{re.escape(site_name)}\b", low):
-                        start_url = site_href
-                        break
-                if not start_url:
-                    start_url = "https://www.google.com"
-
-            return TaskPlan(
+            # General multi-step browser tasks: break compound prompts into clear, easy sequential sub-tasks.
+            start_url = self._infer_browser_start_url(text)
+            subtasks = self._split_browser_subtasks(text)
+            return self._build_browser_subtask_plan(
                 task_id=task_id,
                 original_request=text,
-                objective=text,
-                steps=[
-                    PlanStep(
-                        step_id=1,
-                        title="Open ZETRO browser session",
-                        operation_type=FilesystemIntent.BROWSER_TASK,
-                        tool_name="browser_open",
-                        arguments={"url": start_url, "headless": False},
-                        dependencies=[],
-                        expected_result="Browser session opened visibly.",
-                        retry_policy=RetryPolicy(max_retries=self._max_retries),
-                        verification=VerificationSpec(kind="tool_success"),
-                    ),
-                    PlanStep(
-                        step_id=2,
-                        title="Execute task via Hybrid Vision + DOM agent",
-                        operation_type=FilesystemIntent.BROWSER_TASK,
-                        tool_name="browser_hybrid_agent",
-                        arguments={"objective": text, "max_steps": 10},
-                        dependencies=[1],
-                        expected_result="Browser objective completed and verified.",
-                        retry_policy=RetryPolicy(max_retries=self._max_retries),
-                        verification=VerificationSpec(kind="tool_success"),
-                    ),
-                ],
+                start_url=start_url,
+                subtasks=subtasks,
             )
 
         # 1. Search + Copy + Read + Summarize + Save workflow
@@ -1016,6 +968,158 @@ class TaskPlanner:
             ],
         )
 
+    @staticmethod
+    def _infer_browser_start_url(text: str) -> str:
+        low = (text or "").lower()
+        if any(w in low for w in ("current tab", "current page", "already open")):
+            return ""
+        known_sites = {
+            "gmail": "https://mail.google.com",
+            "youtube": "https://www.youtube.com",
+            "pinterest": "https://www.pinterest.com",
+            "amazon": "https://www.amazon.com",
+            "flipkart": "https://www.flipkart.com",
+            "github": "https://github.com",
+            "wikipedia": "https://www.wikipedia.org",
+            "reddit": "https://www.reddit.com",
+            "linkedin": "https://www.linkedin.com",
+            "whatsapp": "https://web.whatsapp.com",
+            "chatgpt": "https://chatgpt.com",
+            "instagram": "https://www.instagram.com",
+            "facebook": "https://www.facebook.com",
+            "twitter": "https://x.com",
+            "google": "https://www.google.com",
+        }
+        for site_name, site_href in known_sites.items():
+            if re.search(rf"\b{re.escape(site_name)}\b", low):
+                return site_href
+        return "https://www.google.com"
+
+    @staticmethod
+    def _split_browser_subtasks(text: str) -> list[str]:
+        parts = [
+            p.strip(" .,\n\t")
+            for p in re.split(r"(?:\band\s+then\b|\bthen\b|\bafter\s+that\b|;|,\s*(?:and\s+)?)", text, flags=re.IGNORECASE)
+            if p and p.strip(" .,\n\t")
+        ]
+        # Drop leading pure "open my browser" / "open chrome" preamble when followed by real tasks
+        if len(parts) > 1 and re.fullmatch(r"(?:open|launch|start)\s+(?:my\s+)?(?:browser|chrome)", parts[0], re.IGNORECASE):
+            parts = parts[1:]
+        return parts[:8] if parts else [text.strip()]
+
+    def _build_browser_subtask_plan(
+        self,
+        *,
+        task_id: str,
+        original_request: str,
+        start_url: str,
+        subtasks: list[dict[str, str] | str],
+    ) -> TaskPlan:
+        steps: list[PlanStep] = [
+            PlanStep(
+                step_id=1,
+                title="Open Chrome browser session",
+                operation_type=FilesystemIntent.BROWSER_TASK,
+                tool_name="browser_open",
+                arguments={"url": start_url, "headless": False},
+                dependencies=[],
+                expected_result="Chrome session opened visibly.",
+                retry_policy=RetryPolicy(max_retries=self._max_retries),
+                verification=VerificationSpec(kind="tool_success"),
+            )
+        ]
+        prev_id = 1
+        next_id = 2
+        for item in subtasks[:8]:
+            if isinstance(item, dict):
+                title = (item.get("title") or item.get("objective") or "Execute browser sub-task").strip()[:80]
+                objective = (item.get("objective") or title).strip()
+            else:
+                objective = str(item).strip()
+                title = objective[:80]
+            if not objective:
+                continue
+            steps.append(
+                PlanStep(
+                    step_id=next_id,
+                    title=title,
+                    operation_type=FilesystemIntent.BROWSER_TASK,
+                    tool_name="browser_hybrid_agent",
+                    arguments={"objective": objective, "max_steps": 6},
+                    dependencies=[prev_id],
+                    expected_result=f"Completed sub-task: {title}",
+                    retry_policy=RetryPolicy(max_retries=self._max_retries),
+                    verification=VerificationSpec(kind="tool_success"),
+                )
+            )
+            prev_id = next_id
+            next_id += 1
+        if len(steps) == 1:
+            steps.append(
+                PlanStep(
+                    step_id=2,
+                    title="Execute task via Hybrid Vision + DOM agent",
+                    operation_type=FilesystemIntent.BROWSER_TASK,
+                    tool_name="browser_hybrid_agent",
+                    arguments={"objective": original_request, "max_steps": 8},
+                    dependencies=[1],
+                    expected_result="Browser objective completed and verified.",
+                    retry_policy=RetryPolicy(max_retries=self._max_retries),
+                    verification=VerificationSpec(kind="tool_success"),
+                )
+            )
+        return TaskPlan(
+            task_id=task_id,
+            original_request=original_request,
+            objective=original_request,
+            steps=steps,
+        )
+
+    def _decompose_browser_task_with_ai(
+        self,
+        provider: Any,
+        task_id: str,
+        request_text: str,
+    ) -> TaskPlan | None:
+        if provider is None or not hasattr(provider, "generate"):
+            return None
+        prompt = (
+            "You are ZETRO's Browser Task Decomposer. Carefully read the user's request and break it down "
+            "into a clear sequence of small, easy, atomic browser sub-tasks to perform one by one.\n"
+            "Return ONLY a valid JSON object (no markdown fences) with:\n"
+            '  {"start_url": "https://...", "subtasks": [{"title": "<short step title>", "objective": "<clear single-step instruction>"}]}\n'
+            "Rules:\n"
+            "- Keep each subtask simple and focused on ONE clear action or milestone (e.g. search, open first result, read content).\n"
+            "- Keep between 1 and 6 subtasks.\n"
+            "- start_url must be a valid https:// URL (or empty string if user said current tab)."
+        )
+        try:
+            resp = provider.generate(
+                [
+                    ChatMessage(role="system", content=prompt),
+                    ChatMessage(role="user", content=request_text),
+                ]
+            )
+            raw = getattr(resp, "content", "") or ""
+            m = re.search(r"\{.*\}", raw, re.DOTALL)
+            if not m:
+                return None
+            data = json.loads(m.group(0))
+            subtasks = data.get("subtasks")
+            if not isinstance(subtasks, list) or not subtasks:
+                return None
+            start_url = str(data.get("start_url") or "").strip()
+            if not start_url or not start_url.startswith(("http://", "https://")):
+                start_url = self._infer_browser_start_url(request_text)
+            return self._build_browser_subtask_plan(
+                task_id=task_id,
+                original_request=request_text,
+                start_url=start_url,
+                subtasks=subtasks,
+            )
+        except Exception:
+            return None
+
     def create_plan(
         self,
         *,
@@ -1042,8 +1146,43 @@ class TaskPlanner:
 
         if (
             (self._prefer_local and getattr(provider, "name", provider_key) == "local")
-            or spec.operation in {FilesystemIntent.BROWSER_TASK, FilesystemIntent.WEB_RESEARCH}
+            or spec.operation == FilesystemIntent.WEB_RESEARCH
         ):
+            fast_det = self._deterministic_plan(task_id, request_text, spec)
+            if fast_det is not None:
+                return PlanOutcome(
+                    plan=fast_det,
+                    provider=last_provider,
+                    model=last_model,
+                    routing_reason=last_reason,
+                    used_fallback=True,
+                )
+
+        if spec.operation == FilesystemIntent.BROWSER_TASK:
+            # Prefer fast deterministic plans for explicit URL or simple site-search patterns;
+            # for complex/general browser requests, let the AI break them into easy sequential subtasks.
+            if allow_model_planning and not (
+                self._prefer_local and getattr(provider, "name", provider_key) == "local"
+            ):
+                low_req = request_text.lower()
+                is_simple_site_search = bool(
+                    re.search(
+                        r"\bopen\s+(google|youtube|pinterest|bing|duckduckgo|wikipedia|github)\b.*?\bsearch\b",
+                        low_req,
+                    )
+                    or re.search(r"https?://[^\s'\"]+", request_text, re.IGNORECASE)
+                )
+                if not is_simple_site_search:
+                    ai_plan = self._decompose_browser_task_with_ai(provider, task_id, request_text)
+                    if ai_plan is not None:
+                        return PlanOutcome(
+                            plan=ai_plan,
+                            provider=last_provider,
+                            model=last_model,
+                            routing_reason=last_reason,
+                            used_fallback=False,
+                        )
+
             fast_det = self._deterministic_plan(task_id, request_text, spec)
             if fast_det is not None:
                 return PlanOutcome(

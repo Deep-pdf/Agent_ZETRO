@@ -1,5 +1,5 @@
-"""Tests for Chrome Profile Adapter (Soumodeep Santra), ZETRO Agent Pointer Glide,
-and Hybrid Vision + DOM Browser Agent Loop."""
+"""Tests for Chrome Profile Adapter, Side-by-Side Chrome Launch, ZETRO Agent Pointer Glide,
+Task Breakdown, and Hybrid Vision + DOM Browser Agent Loop."""
 
 from __future__ import annotations
 
@@ -82,10 +82,10 @@ def test_find_chrome_profile_from_mock_local_state(
                     "user_name": "other@example.com",
                     "gaia_name": "Other User",
                 },
-                "Profile 2": {
-                    "name": "Soumodeep",
-                    "user_name": "soumodeepsantra5@gmail.com",
-                    "gaia_name": "Soumodeep Santra",
+                "Profile 9": {
+                    "name": "WorkProfile",
+                    "user_name": "testuser@example.com",
+                    "gaia_name": "Test User",
                 },
             }
         }
@@ -94,9 +94,9 @@ def test_find_chrome_profile_from_mock_local_state(
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData" / "Local"))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
 
-    found_user_data, found_profile = find_chrome_profile("soumodeepsantra5@gmail.com")
+    found_user_data, found_profile = find_chrome_profile("testuser@example.com")
     assert Path(found_user_data) == user_data
-    assert found_profile == "Profile 2"
+    assert found_profile == "Profile 9"
 
 
 def test_chrome_profile_adapter_registered_and_config_defaults(tmp_path: Path) -> None:
@@ -107,35 +107,50 @@ def test_chrome_profile_adapter_registered_and_config_defaults(tmp_path: Path) -
     cfg = ConfigManager(config_path=tmp_path / "cfg.json", use_keyring=False)
     bcfg = cfg.to_browser_settings()
     assert bcfg.selected_browser == "chrome_profile"
-    assert bcfg.profile_dir == "Profile 2"
+    assert bcfg.profile_dir == ""
     assert bcfg.default_browser_session == "persistent"
 
 
-def test_chrome_profile_adapter_raises_actionable_error_when_locked_without_cdp(
+def test_chrome_profile_adapter_launches_side_by_side_when_main_profile_locked(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    user_data = tmp_path / "User Data"
-    (user_data / "Profile 2").mkdir(parents=True)
+    user_data = tmp_path / "Google" / "Chrome" / "User Data"
+    (user_data / "Profile 9").mkdir(parents=True)
+    (user_data / "Profile 9" / "Preferences").write_text('{"test": true}', encoding="utf-8")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
     adapter = ChromeProfileAdapter()
-    monkeypatch.setattr("browser.adapters.find_chrome_profile", lambda *_a, **_kw: (str(user_data), "Profile 2"))
-    monkeypatch.setattr(adapter, "_cdp_ready", lambda port=9222: False)
+    monkeypatch.setattr("browser.adapters.find_chrome_profile", lambda *_a, **_kw: (str(user_data), "Profile 9"))
+    monkeypatch.setattr("browser.adapters._find_system_binary", lambda _cands: "chrome.exe")
+
+    launched_cmds: list[list[str]] = []
 
     class _FakeSubprocess:
         DEVNULL = -3
 
         @staticmethod
-        def Popen(*args, **kwargs):
-            return SimpleNamespace(poll=lambda: 0, returncode=0)
+        def Popen(cmd, **kwargs):
+            launched_cmds.append(list(cmd))
+            if len(launched_cmds) == 1:
+                # Simulate main Chrome User Data locked by already-open Chrome window
+                return SimpleNamespace(poll=lambda: 0, returncode=0)
+            return SimpleNamespace(poll=lambda: None, returncode=None)
 
     monkeypatch.setattr("browser.adapters.subprocess", _FakeSubprocess)
     monkeypatch.setattr("browser.adapters.time.sleep", lambda _s: None)
-    monkeypatch.setattr("browser.adapters._find_system_binary", lambda _cands: "chrome.exe")
+    monkeypatch.setattr(adapter, "_cdp_ready", lambda ep="": ep == "http://127.0.0.1:9224" and len(launched_cmds) >= 2)
 
-    with pytest.raises(BrowserAdapterError) as exc:
-        adapter.launch(pw=None, headless=False, profile_dir="Profile 2")
-    msg = str(exc.value)
-    assert "9222" in msg
-    assert "Chrome" in msg
+    fake_ctx = SimpleNamespace(pages=[])
+    fake_browser = SimpleNamespace(contexts=[fake_ctx])
+    fake_pw = SimpleNamespace(chromium=SimpleNamespace(connect_over_cdp=lambda ep: fake_browser))
+
+    browser, ctx, is_persistent = adapter.launch(pw=fake_pw, headless=False, profile_dir="Profile 9")
+    assert browser is fake_browser
+    assert ctx is fake_ctx
+    assert is_persistent is False
+    assert len(launched_cmds) == 2
+    assert any("ZETRO" in arg and "ChromeProfileData" in arg for arg in launched_cmds[1])
+    assert (tmp_path / "ZETRO" / "ChromeProfileData" / "Default" / "Preferences").is_file()
 
 
 def test_zetro_pointer_overlay_and_smooth_hover_glide(hybrid_site: str) -> None:
@@ -186,15 +201,63 @@ def test_task_planner_routes_general_browser_task_to_hybrid_agent(tmp_path: Path
     )
     planned = planner.create_plan(
         task_id="task_hybrid_1",
-        request_text="Open my browser and check unread messages in Gmail",
+        request_text="Open Gmail, find the latest unread email, and summarize it",
         allow_model_planning=False,
     )
     assert planned.plan is not None
     tool_names = [s.tool_name for s in planned.plan.steps]
-    assert tool_names == ["browser_open", "browser_hybrid_agent"]
+    assert tool_names[0] == "browser_open"
     assert planned.plan.steps[0].arguments.get("url") == "https://mail.google.com"
     assert planned.plan.steps[0].arguments.get("headless") is False
-    assert "Gmail" in planned.plan.steps[1].arguments.get("objective", "")
+    assert tool_names[1:] == ["browser_hybrid_agent", "browser_hybrid_agent", "browser_hybrid_agent"]
+    assert planned.plan.steps[1].dependencies == [1]
+    assert planned.plan.steps[2].dependencies == [2]
+    assert planned.plan.steps[3].dependencies == [3]
+
+
+def test_task_planner_ai_decomposes_browser_task_into_easy_steps(tmp_path: Path) -> None:
+    registry = create_default_registry()
+    perms = PermissionManager(allowed_dirs=(tmp_path,), mode=PermissionMode.FULL_CONTROL, base_dir=tmp_path)
+
+    class _DecomposerProv:
+        model = "gemini-2.5-flash"
+
+        def generate(self, messages):
+            return ProviderResponse(
+                content=json.dumps(
+                    {
+                        "start_url": "https://www.amazon.com",
+                        "subtasks": [
+                            {"title": "Search for headphones", "objective": "Type wireless headphones in the search box and submit"},
+                            {"title": "Open top result", "objective": "Click the first highly rated wireless headphones product"},
+                        ],
+                    }
+                ),
+                provider="gemini",
+                model="gemini-2.5-flash",
+            )
+
+    planner = TaskPlanner(
+        router=SimpleNamespace(
+            resolve_for_query=lambda _q: SimpleNamespace(
+                provider_key="gemini", mode="online", model="gemini-2.5-flash", reason="test"
+            ),
+            get_provider=lambda _k: _DecomposerProv(),
+        ),  # type: ignore[arg-type]
+        tool_registry=registry,
+        permission_manager=perms,
+    )
+    planned = planner.create_plan(
+        task_id="task_ai_decomp",
+        request_text="Go to Amazon and find top wireless headphones",
+        allow_model_planning=True,
+    )
+    assert planned.plan is not None
+    assert planned.used_fallback is False
+    assert [s.tool_name for s in planned.plan.steps] == ["browser_open", "browser_hybrid_agent", "browser_hybrid_agent"]
+    assert planned.plan.steps[0].arguments.get("url") == "https://www.amazon.com"
+    assert planned.plan.steps[1].title == "Search for headphones"
+    assert planned.plan.steps[2].title == "Open top result"
 
 
 def test_hybrid_vision_dom_loop_receives_screenshot_and_dom_and_executes(hybrid_site: str) -> None:

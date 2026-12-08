@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import Future
 from dataclasses import dataclass
 import logging
+import os
 from pathlib import Path
 import queue
 import threading
@@ -1619,7 +1620,7 @@ def get_shared_browser_engine() -> BrowserEngine:
     with _SHARED_ENGINE_LOCK:
         if _SHARED_ENGINE is None:
             b_type = "chrome_profile"
-            prof_dir = "Profile 2"
+            prof_dir = os.environ.get("ZETRO_CHROME_PROFILE_DIR", "")
             cdp_url = ""
             headless = False
             ptr_enabled = True
@@ -1632,7 +1633,9 @@ def get_shared_browser_engine() -> BrowserEngine:
 
                 cfg = ConfigManager().to_browser_settings()
                 b_type = cfg.selected_browser or "chrome_profile"
-                prof_dir = cfg.profile_dir or "Profile 2"
+                if b_type == "chromium":
+                    b_type = "chrome_profile"
+                prof_dir = cfg.profile_dir or os.environ.get("ZETRO_CHROME_PROFILE_DIR", "")
                 cdp_url = cfg.cdp_url
                 headless = not cfg.visible_browser_enabled
                 ptr_enabled = cfg.agent_pointer_enabled

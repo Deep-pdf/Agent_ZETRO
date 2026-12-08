@@ -52,8 +52,27 @@ SUPPORTED_ADAPTER_IDS: tuple[str, ...] = (
 )
 
 
-def find_chrome_profile(email_or_name: str = "soumodeepsantra5@gmail.com") -> tuple[str, str]:
-    """Locate Chrome User Data dir and matching profile directory (e.g. 'Profile 2') from Local State."""
+def _read_local_env_var(key: str) -> str:
+    val = os.environ.get(key, "").strip()
+    if val:
+        return val
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    if env_path.is_file():
+        try:
+            for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                if k.strip() == key:
+                    return v.strip().strip('"').strip("'")
+        except Exception:
+            pass
+    return ""
+
+
+def find_chrome_profile(email_or_name: str = "") -> tuple[str, str]:
+    """Locate Chrome User Data dir and matching profile directory from Local State."""
     if os.name == "nt":
         local = os.environ.get("LOCALAPPDATA", "")
         user_data = (Path(local) / "Google" / "Chrome" / "User Data") if local else (Path.home() / "AppData" / "Local" / "Google" / "Chrome" / "User Data")
@@ -61,24 +80,33 @@ def find_chrome_profile(email_or_name: str = "soumodeepsantra5@gmail.com") -> tu
         user_data = Path.home() / ".config" / "google-chrome"
 
     local_state = user_data / "Local State"
-    needle = (email_or_name or "").strip().lower()
+    needle = (email_or_name or _read_local_env_var("ZETRO_CHROME_PROFILE_EMAIL")).strip().lower()
     if local_state.is_file():
         try:
             data = json.loads(local_state.read_text(encoding="utf-8"))
-            info_cache = data.get("profile", {}).get("info_cache", {})
+            profile_obj = data.get("profile", {})
+            info_cache = profile_obj.get("info_cache", {})
             if isinstance(info_cache, dict):
+                if needle:
+                    for prof_dir, meta in info_cache.items():
+                        if not isinstance(meta, dict):
+                            continue
+                        blob = " ".join(
+                            str(meta.get(k, "")).lower()
+                            for k in ("user_name", "name", "gaia_name")
+                        )
+                        if needle in blob:
+                            return str(user_data), str(prof_dir)
+                # Fall back to last_used or first signed-in profile if no filter specified
+                last_used = str(profile_obj.get("last_used") or "").strip()
+                if last_used and last_used in info_cache:
+                    return str(user_data), last_used
                 for prof_dir, meta in info_cache.items():
-                    if not isinstance(meta, dict):
-                        continue
-                    blob = " ".join(
-                        str(meta.get(k, "")).lower()
-                        for k in ("user_name", "name", "gaia_name")
-                    )
-                    if needle and needle in blob:
+                    if isinstance(meta, dict) and str(meta.get("user_name", "")).strip():
                         return str(user_data), str(prof_dir)
         except Exception:
             pass
-    return str(user_data), "Default"
+    return str(user_data), _read_local_env_var("ZETRO_CHROME_PROFILE_DIR") or "Default"
 
 
 def _find_system_binary(candidates: tuple[str, ...]) -> str:
@@ -244,7 +272,7 @@ class ChromeCDPAdapter(_CDPAttachAdapter):
 
 
 class ChromeProfileAdapter(BrowserAdapter):
-    """Launch or attach to the user's real Google Chrome profile (e.g. Soumodeep Santra / Profile 2)."""
+    """Launch or attach to the user's real Google Chrome profile, even alongside an open Chrome window."""
 
     adapter_id = "chrome_profile"
     display_name = "Google Chrome (User Profile)"
@@ -257,46 +285,52 @@ class ChromeProfileAdapter(BrowserAdapter):
         except Exception:
             return False
 
-    def launch(
+    @staticmethod
+    def _seed_isolated_chrome_profile(src_user_data: Path, prof_name: str, dst_user_data: Path) -> None:
+        """Best-effort copy of non-locked Chrome profile files into ZETRO's persistent Chrome data dir."""
+        src_prof = src_user_data / prof_name
+        dst_prof = dst_user_data / "Default"
+        if not src_prof.is_dir():
+            return
+        dst_prof.mkdir(parents=True, exist_ok=True)
+        # Copy Local State if not already present
+        src_ls = src_user_data / "Local State"
+        dst_ls = dst_user_data / "Local State"
+        if src_ls.is_file() and not dst_ls.exists():
+            try:
+                shutil.copy2(src_ls, dst_ls)
+            except OSError:
+                pass
+        for rel in ("Preferences", "Bookmarks", "Web Data", "Login Data"):
+            sp = src_prof / rel
+            dp = dst_prof / rel
+            if sp.is_file() and not dp.exists():
+                try:
+                    shutil.copy2(sp, dp)
+                except OSError:
+                    pass
+        # Best-effort copy of Network/Cookies if not exclusively locked
+        src_cookies = src_prof / "Network" / "Cookies"
+        dst_net = dst_prof / "Network"
+        if src_cookies.is_file() and not (dst_net / "Cookies").exists():
+            try:
+                dst_net.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_cookies, dst_net / "Cookies")
+            except OSError:
+                pass
+
+    def _launch_and_connect(
         self,
         pw: Any,
         *,
+        chrome_bin: str,
+        user_data_dir: str,
+        prof_name: str,
+        port: str,
+        endpoint: str,
         headless: bool,
-        executable_path: str = "",
-        profile_dir: str = "",
-        cdp_url: str = "",
-        viewport: dict[str, int] | None = None,
-    ) -> tuple[Any, Any, bool]:
-        endpoint = (cdp_url or "http://127.0.0.1:9222").strip()
-        if self._cdp_ready(endpoint):
-            browser = pw.chromium.connect_over_cdp(endpoint)
-            contexts = list(getattr(browser, "contexts", []) or [])
-            context = contexts[0] if contexts else browser.new_context(viewport=viewport or {"width": 1280, "height": 800})
-            return browser, context, False
-
-        chrome_bin = executable_path.strip() or _find_system_binary(
-            (
-                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-                "google-chrome",
-                "chrome",
-            )
-        )
-        if not chrome_bin:
-            raise BrowserAdapterError("Google Chrome executable not found on this system.")
-
-        user_data_dir, detected_prof = find_chrome_profile("soumodeepsantra5@gmail.com")
-        prof_name = profile_dir.strip() or detected_prof
-        # If profile_dir was passed as a full path, split into user_data_dir + Default
-        p_obj = Path(prof_name)
-        if p_obj.is_absolute() or "\\" in prof_name or "/" in prof_name:
-            user_data_dir = str(p_obj)
-            prof_name = "Default"
-
-        port = "9222"
-        if ":" in endpoint.rsplit("/", 1)[-1]:
-            port = endpoint.rsplit(":", 1)[-1].strip("/")
-
+        viewport: dict[str, int] | None,
+    ) -> tuple[Any, Any, bool] | None:
         cmd = [
             chrome_bin,
             f"--user-data-dir={user_data_dir}",
@@ -317,15 +351,95 @@ class ChromeProfileAdapter(BrowserAdapter):
                 context = contexts[0] if contexts else browser.new_context(viewport=viewport or {"width": 1280, "height": 800})
                 return browser, context, False
             if proc.poll() is not None:
-                raise BrowserAdapterError(
-                    f"Chrome could not start with profile '{prof_name}' (exit code {proc.returncode}). "
-                    "Close any existing Chrome windows running without --remote-debugging-port=9222 and try again."
-                )
+                return None
             time.sleep(0.25)
+        return None
+
+    def launch(
+        self,
+        pw: Any,
+        *,
+        headless: bool,
+        executable_path: str = "",
+        profile_dir: str = "",
+        cdp_url: str = "",
+        viewport: dict[str, int] | None = None,
+    ) -> tuple[Any, Any, bool]:
+        endpoint = (cdp_url or "http://127.0.0.1:9222").strip()
+        if self._cdp_ready(endpoint):
+            browser = pw.chromium.connect_over_cdp(endpoint)
+            contexts = list(getattr(browser, "contexts", []) or [])
+            context = contexts[0] if contexts else browser.new_context(viewport=viewport or {"width": 1280, "height": 800})
+            return browser, context, False
+
+        # Also reuse ZETRO's dedicated side-by-side Chrome CDP session if already running on 9224
+        side_endpoint = "http://127.0.0.1:9224"
+        if not cdp_url.strip() and self._cdp_ready(side_endpoint):
+            browser = pw.chromium.connect_over_cdp(side_endpoint)
+            contexts = list(getattr(browser, "contexts", []) or [])
+            context = contexts[0] if contexts else browser.new_context(viewport=viewport or {"width": 1280, "height": 800})
+            return browser, context, False
+
+        chrome_bin = executable_path.strip() or _find_system_binary(
+            (
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                "google-chrome",
+                "chrome",
+            )
+        )
+        if not chrome_bin:
+            raise BrowserAdapterError("Google Chrome executable not found on this system.")
+
+        user_data_dir, detected_prof = find_chrome_profile("")
+        prof_name = profile_dir.strip() or detected_prof
+        p_obj = Path(prof_name)
+        if p_obj.is_absolute() or "\\" in prof_name or "/" in prof_name:
+            user_data_dir = str(p_obj)
+            prof_name = "Default"
+
+        port = "9222"
+        if ":" in endpoint.rsplit("/", 1)[-1]:
+            port = endpoint.rsplit(":", 1)[-1].strip("/")
+
+        # 1. Try launching directly with the user's main Chrome profile
+        res = self._launch_and_connect(
+            pw,
+            chrome_bin=chrome_bin,
+            user_data_dir=user_data_dir,
+            prof_name=prof_name,
+            port=port,
+            endpoint=endpoint,
+            headless=headless,
+            viewport=viewport,
+        )
+        if res is not None:
+            return res
+
+        # 2. Main Chrome User Data is locked by an already-open Chrome window without CDP.
+        # Launch real Google Chrome in a persistent side-by-side ZETRO Chrome User Data directory!
+        if os.name == "nt":
+            local_root = Path(os.environ.get("LOCALAPPDATA", "") or (Path.home() / "AppData" / "Local"))
+        else:
+            local_root = Path.home() / ".config"
+        zetro_chrome_dir = local_root / "ZETRO" / "ChromeProfileData"
+        self._seed_isolated_chrome_profile(Path(user_data_dir), prof_name, zetro_chrome_dir)
+        side_port = "9224"
+        side_res = self._launch_and_connect(
+            pw,
+            chrome_bin=chrome_bin,
+            user_data_dir=str(zetro_chrome_dir),
+            prof_name="Default",
+            port=side_port,
+            endpoint=side_endpoint,
+            headless=headless,
+            viewport=viewport,
+        )
+        if side_res is not None:
+            return side_res
 
         raise BrowserAdapterError(
-            f"Timed out waiting for Chrome profile '{prof_name}' CDP endpoint at {endpoint}. "
-            "Close existing Chrome windows and retry so ZETRO can attach to your logged-in Chrome profile."
+            f"Could not launch Google Chrome with profile '{prof_name}' or side-by-side ZETRO Chrome data dir."
         )
 
 

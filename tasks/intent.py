@@ -191,16 +191,18 @@ def classify_filesystem_intent(request_text: str) -> IntentClassification:
     has_url = bool(re.search(r"https?://", low))
     has_site_search = bool(
         re.search(
-            r"\bopen\s+(?:google|youtube|pinterest|bing|duckduckgo|github|wikipedia|reddit|amazon)\b",
+            r"\b(?:open|go\s+to|visit|check|launch|use)\s+(?:chrome|google|gmail|youtube|pinterest|bing|duckduckgo|github|wikipedia|reddit|amazon|flipkart|linkedin|whatsapp|chatgpt|instagram|facebook|twitter)\b",
             low,
         )
     )
+    has_domain = bool(re.search(r"\b[a-z0-9-]+\.(?:com|org|net|io|dev|in|co)\b", low))
     has_browser_words = bool(
         re.search(
-            r"\b(browser|webpage|web\s*page|website|tab|screenshot|scroll|click\s+on|navigate\s+to)\b",
+            r"\b(browser|chrome|webpage|web\s*page|website|tab|screenshot|scroll|click\s+on|navigate\s+to|gmail|youtube|pinterest|amazon|flipkart|chatgpt|whatsapp)\b",
             low,
         )
         or has_site_search
+        or has_domain
     )
     has_research_words = bool(
         re.search(

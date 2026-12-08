@@ -58,7 +58,7 @@ class BrowserConfigSettings:
     default_browser_session: str = "persistent"
     download_directory: str = ""
     selected_browser: str = "chrome_profile"
-    profile_dir: str = "Profile 2"
+    profile_dir: str = ""
     cdp_url: str = ""
     vision_enabled: bool = True
     ocr_enabled: bool = True
@@ -650,7 +650,7 @@ class ConfigManager:
             or "isolated",
             download_directory=str(b.get("download_directory", defaults.download_directory)).strip(),
             selected_browser=str(b.get("selected_browser", defaults.selected_browser)).strip().lower() or "chrome_profile",
-            profile_dir=str(b.get("profile_dir", defaults.profile_dir)).strip() or "Profile 2",
+            profile_dir=str(b.get("profile_dir", defaults.profile_dir)).strip(),
             cdp_url=str(b.get("cdp_url", defaults.cdp_url)).strip(),
             vision_enabled=bool(b.get("vision_enabled", defaults.vision_enabled)),
             ocr_enabled=bool(b.get("ocr_enabled", defaults.ocr_enabled)),
